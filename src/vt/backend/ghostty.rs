@@ -49,7 +49,7 @@ static WORKERS: LazyLock<Result<Vec<mpsc::SyncSender<Work>>, String>> = LazyLock
 });
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) struct GhosttyBackend {
+pub(in crate::vt) struct GhosttyBackend {
     id: usize,
     worker: mpsc::SyncSender<Work>,
     pending: Vec<u8>,
@@ -58,7 +58,10 @@ pub(super) struct GhosttyBackend {
 }
 
 impl GhosttyBackend {
-    pub(super) fn new(size: PtySize, metrics: DisplayMetrics) -> Result<Self, VtBackendError> {
+    pub(in crate::vt) fn new(
+        size: PtySize,
+        metrics: DisplayMetrics,
+    ) -> Result<Self, VtBackendError> {
         let workers = WORKERS
             .as_ref()
             .map_err(|error| VtBackendError::Native(error.clone()))?;
@@ -683,6 +686,7 @@ fn visible_text(terminal: &Terminal) -> Result<String, Error> {
     let selection = active_selection(terminal)?;
     let options = fmt::FormatterOptions::new()
         .with_trim(true)
+        .with_unwrap(true)
         .with_selection(&selection);
     let bytes = fmt::Formatter::new(terminal, options)?.format_alloc()?;
     Ok(normalize_text(&bytes))
@@ -711,6 +715,7 @@ fn write_ansi(terminal: &Terminal, output: &mut Vec<u8>) -> Result<(), Error> {
     let active = active_selection(terminal)?;
     let options = fmt::FormatterOptions::new()
         .with_format(fmt::Format::Vt)
+        .with_unwrap(true)
         .with_selection(&active)
         .with_modes(true)
         .with_cursor(true)

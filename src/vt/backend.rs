@@ -1,6 +1,6 @@
 #[cfg(feature = "ghostty-vt")]
-mod ghostty;
-mod rust;
+pub(super) mod ghostty;
+pub(super) mod paged;
 
 use super::{DisplayMetrics, InputModes, ScreenCell, ScreenCursor, ScrollbackPage};
 use crate::PtySize;
@@ -222,24 +222,4 @@ pub(super) trait VtBackend: Send {
         size: PtySize,
         metrics: DisplayMetrics,
     ) -> Result<Vec<u8>, VtBackendError>;
-}
-
-pub(super) fn open(
-    kind: VtBackendKind,
-    size: PtySize,
-    _metrics: DisplayMetrics,
-) -> Result<Box<dyn VtBackend>, VtBackendError> {
-    match kind {
-        VtBackendKind::Rust => Ok(Box::new(rust::RustBackend::new(size))),
-        VtBackendKind::Ghostty => {
-            #[cfg(feature = "ghostty-vt")]
-            {
-                Ok(Box::new(ghostty::GhosttyBackend::new(size, _metrics)?))
-            }
-            #[cfg(not(feature = "ghostty-vt"))]
-            {
-                Err(VtBackendError::Unavailable)
-            }
-        }
-    }
 }

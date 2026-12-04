@@ -19,7 +19,7 @@ use self::framer::Framer;
 use self::render::Renderer;
 use crate::PtySize;
 
-const CHECKPOINT_VERSION: u8 = 2;
+const CHECKPOINT_VERSION: u8 = 3;
 const CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
 const CHECKPOINT_ACTIONS: usize = 65_536;
 
@@ -27,7 +27,47 @@ pub use backend::{
     KeyAction, KeyCode, KeyEvent, KeyModifiers, MouseAction, MouseButton, MouseEvent,
     VtBackendError, VtBackendKind, VtInput, VtRenderDamage, VtRenderRow,
 };
-pub use vt100::{Color, CursorStyle, MouseProtocolEncoding, MouseProtocolMode};
+/// A terminal palette entry or its explicit RGB value.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum Color {
+    #[default]
+    Default,
+    Idx(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// The visual cursor style requested by DECSCUSR.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CursorStyle {
+    #[default]
+    Default,
+    BlinkBlock,
+    SteadyBlock,
+    BlinkUnderline,
+    SteadyUnderline,
+    BlinkVerticalBar,
+    SteadyVerticalBar,
+}
+
+/// Which pointer events the application has requested.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MouseProtocolMode {
+    #[default]
+    None,
+    Press,
+    PressRelease,
+    ButtonMotion,
+    AnyMotion,
+}
+
+/// Coordinate encoding for terminal mouse reports.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MouseProtocolEncoding {
+    #[default]
+    Default,
+    Utf8,
+    Sgr,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DisplayMetrics {
@@ -463,12 +503,8 @@ impl Vt {
             .checked_add(bytes.len() as u64)
             .expect("terminal raw offset exhausted");
         if self.is_continuous() {
-            let renderer = &mut self.renderer;
-            let mut output = publish.then_some(&mut update);
-            self.framer.advance(bytes, |token| {
-                renderer.consume(token, output.as_deref_mut());
-            });
-            renderer.flush(output);
+            self.renderer
+                .advance(&mut self.framer, bytes, publish.then_some(&mut update));
             if self.renderer.failed() {
                 self.mark_gap(IncompleteReason::ScreenGap);
                 update.filtered.clear();

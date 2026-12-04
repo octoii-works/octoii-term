@@ -1,5 +1,8 @@
-use super::backend::{VtBackend, VtBackendError, open};
-use super::framer::Token;
+#[cfg(feature = "ghostty-vt")]
+use super::backend::ghostty::GhosttyBackend;
+use super::backend::paged::PagedBackend;
+use super::backend::{VtBackend, VtBackendError};
+use super::framer::{Framer, Token};
 use super::{
     DisplayMetrics, IncompleteReason, InputModes, ProgramState, ProgramStatus, ScreenCursor,
     ScreenSnapshot, ScrollbackPage, TermEvent, TermMeta, UntrustedResumeHint, VtBackendKind,
@@ -9,8 +12,131 @@ use crate::PtySize;
 
 const STATUS_CHARS: usize = 256;
 
-pub(super) struct Renderer {
-    backend: Box<dyn VtBackend>,
+// One enum dispatch enters a monomorphized interpreter for an entire input chunk.
+// The boxes own backend state for the lifetime of a terminal; there is no per-token vtable call.
+pub(super) enum Renderer {
+    Rust(Box<Interpreter<PagedBackend>>),
+    #[cfg(feature = "ghostty-vt")]
+    Ghostty(Box<Interpreter<GhosttyBackend>>),
+}
+
+macro_rules! dispatch_renderer {
+    ($renderer:expr, $method:ident($($argument:expr),* $(,)?)) => {
+        match $renderer {
+            Renderer::Rust(interpreter) => interpreter.$method($($argument),*),
+            #[cfg(feature = "ghostty-vt")]
+            Renderer::Ghostty(interpreter) => interpreter.$method($($argument),*),
+        }
+    };
+}
+
+impl Renderer {
+    pub(super) fn new(size: PtySize, kind: VtBackendKind) -> Result<Self, VtBackendError> {
+        let metrics = DisplayMetrics::default();
+        match kind {
+            VtBackendKind::Rust => Ok(Self::Rust(Box::new(Interpreter::new(
+                size,
+                metrics,
+                PagedBackend::new(size),
+            )))),
+            VtBackendKind::Ghostty => {
+                #[cfg(feature = "ghostty-vt")]
+                {
+                    Ok(Self::Ghostty(Box::new(Interpreter::new(
+                        size,
+                        metrics,
+                        GhosttyBackend::new(size, metrics)?,
+                    ))))
+                }
+                #[cfg(not(feature = "ghostty-vt"))]
+                {
+                    Err(VtBackendError::Unavailable)
+                }
+            }
+        }
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        framer: &mut Framer,
+        bytes: &[u8],
+        output: Option<&mut VtUpdate>,
+    ) {
+        dispatch_renderer!(self, advance(framer, bytes, output))
+    }
+
+    pub(super) fn resize(&mut self, size: PtySize) {
+        dispatch_renderer!(self, resize(size))
+    }
+
+    pub(super) fn set_metrics(&mut self, metrics: DisplayMetrics) {
+        dispatch_renderer!(self, set_metrics(metrics))
+    }
+
+    pub(super) fn size(&self) -> PtySize {
+        dispatch_renderer!(self, size())
+    }
+
+    pub(super) fn can_snapshot(&self) -> bool {
+        dispatch_renderer!(self, can_snapshot())
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        dispatch_renderer!(self, failed())
+    }
+
+    pub(super) fn encode_input(&mut self, input: &[VtInput]) -> Result<Vec<u8>, VtBackendError> {
+        dispatch_renderer!(self, encode_input(input))
+    }
+
+    pub(super) fn stream_offset(&self) -> u64 {
+        dispatch_renderer!(self, stream_offset())
+    }
+
+    pub(super) fn meta(&self) -> &TermMeta {
+        dispatch_renderer!(self, meta())
+    }
+
+    pub(super) fn bracketed_paste(&self) -> bool {
+        dispatch_renderer!(self, bracketed_paste())
+    }
+
+    pub(super) fn clear_status(&mut self) -> Option<TermEvent> {
+        dispatch_renderer!(self, clear_status())
+    }
+
+    pub(super) fn snapshot(&self) -> Result<VtSnapshot, VtBackendError> {
+        dispatch_renderer!(self, snapshot())
+    }
+
+    pub(super) fn render_update(&mut self) -> Result<Option<VtRenderUpdate>, VtBackendError> {
+        dispatch_renderer!(self, render_update())
+    }
+
+    pub(super) fn history_start(&self) -> Result<u64, VtBackendError> {
+        dispatch_renderer!(self, history_start())
+    }
+
+    pub(super) fn restore_history_start(&mut self, start: u64) -> Result<(), VtBackendError> {
+        dispatch_renderer!(self, restore_history_start(start))
+    }
+
+    pub(super) fn read_screen(
+        &self,
+        raw_offset: u64,
+        reason: Option<IncompleteReason>,
+        history_lines: usize,
+    ) -> ScreenSnapshot {
+        dispatch_renderer!(self, read_screen(raw_offset, reason, history_lines))
+    }
+
+    pub(super) fn fetch_scrollback(&self, before_line: u64, limit: usize) -> ScrollbackPage {
+        dispatch_renderer!(self, fetch_scrollback(before_line, limit))
+    }
+}
+
+pub(super) struct Interpreter<B> {
+    backend: B,
     size: PtySize,
     meta: TermMeta,
     metrics: DisplayMetrics,
@@ -37,11 +163,10 @@ struct GridView {
     saved_origin: bool,
 }
 
-impl Renderer {
-    pub(super) fn new(size: PtySize, kind: VtBackendKind) -> Result<Self, VtBackendError> {
-        let metrics = DisplayMetrics::default();
-        Ok(Self {
-            backend: open(kind, size, metrics)?,
+impl<B: VtBackend> Interpreter<B> {
+    fn new(size: PtySize, metrics: DisplayMetrics, backend: B) -> Self {
+        Self {
+            backend,
             size,
             meta: TermMeta::default(),
             metrics,
@@ -50,7 +175,12 @@ impl Renderer {
             failed: false,
             rendered: None,
             view: [GridView::default(); 2],
-        })
+        }
+    }
+
+    fn advance(&mut self, framer: &mut Framer, bytes: &[u8], mut output: Option<&mut VtUpdate>) {
+        framer.advance(bytes, |token| self.consume(token, output.as_deref_mut()));
+        self.flush(output);
     }
 
     pub(super) fn resize(&mut self, size: PtySize) {
@@ -359,6 +489,8 @@ impl Renderer {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn osc(&mut self, body: &[u8], mut output: Option<&mut VtUpdate>) {
         let mut fields = body.splitn(2, |byte| *byte == b';');
         let number = fields.next().unwrap_or_default();

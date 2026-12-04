@@ -12,7 +12,7 @@ The `process` module also exposes the local PTY launch path with a verified dire
 
 ## VT backends
 
-The default feature set uses the Rust VT backend and builds without Zig. Enable `ghostty-vt` to use the `libghostty-vt` 1.0.1 backend. Apple targets use its prebuilt XCFramework. Building the feature on Linux requires Zig 0.17. `TermOptions::with_vt_backend` selects either backend explicitly in a feature build. Both backends use the same terminal query, filtering, attachment, and checkpoint contracts.
+The default feature set uses the Rust VT backend and builds without Zig. The live grid and scrollback share paged 8-byte cells, and the framer feeds printable text and control tokens directly into the selected backend. Enable `ghostty-vt` to use the `libghostty-vt` 1.0.1 backend. Apple targets use its prebuilt XCFramework. Building the feature on Linux requires Zig 0.17. `TermOptions::with_vt_backend` selects either backend explicitly in a feature build. Both backends use the same terminal query, filtering, attachment, and checkpoint contracts.
 
 Run the shared VT differential suite and sequential performance fixtures with:
 
