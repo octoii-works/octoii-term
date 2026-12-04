@@ -1,19 +1,23 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::AsyncWrite;
 use tokio::sync::{Notify, watch};
 
-use crate::protocol::{HolderFrame, OUTPUT_QUEUE_BYTES, Reject, Reply, write_frame};
+use crate::protocol::{HolderFrame, OUTPUT_QUEUE_BYTES, Reject, Reply, TermId, write_frame};
 
 const DATA_FRAMES: usize = 2048;
 const CONTROL_FRAMES: usize = 256;
+// A single flood cannot occupy the whole transport while other PTYs need it.
+const LIVE_BYTES_PER_TERM: usize = 128 * 1024;
+const LIVE_FRAMES_PER_TERM: usize = 32;
 
 #[derive(Clone, Copy)]
 pub(super) enum Charge {
     Control,
-    Data(usize),
+    Replay(usize),
+    Live { term: TermId, bytes: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -33,18 +37,75 @@ struct Queue {
     data_bytes: usize,
     data_frames: usize,
     control_frames: usize,
+    live: BTreeMap<TermId, LiveCharge>,
     closed: bool,
 }
 
+#[derive(Default)]
+struct LiveCharge {
+    bytes: usize,
+    frames: usize,
+}
+
 impl Queue {
-    fn release(&mut self, charge: Charge) {
+    fn data_capacity(&self) -> usize {
+        if self.closed || self.data_frames == DATA_FRAMES {
+            return 0;
+        }
+        OUTPUT_QUEUE_BYTES - self.data_bytes
+    }
+
+    fn live_capacity(&self, term: TermId) -> usize {
+        let per_term = match self.live.get(&term) {
+            Some(live) if live.frames < LIVE_FRAMES_PER_TERM => LIVE_BYTES_PER_TERM - live.bytes,
+            Some(_) => 0,
+            None => LIVE_BYTES_PER_TERM,
+        };
+        self.data_capacity().min(per_term)
+    }
+
+    fn reserve(&mut self, charge: Charge) -> bool {
+        match charge {
+            Charge::Control if self.control_frames < CONTROL_FRAMES => self.control_frames += 1,
+            Charge::Replay(bytes) if bytes <= self.data_capacity() => {
+                self.data_frames += 1;
+                self.data_bytes += bytes;
+            }
+            Charge::Live { term, bytes } if bytes <= self.live_capacity(term) => {
+                self.data_frames += 1;
+                self.data_bytes += bytes;
+                let live = self.live.entry(term).or_default();
+                live.bytes += bytes;
+                live.frames += 1;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn release(&mut self, charge: Charge) -> bool {
+        let data_was_full = self.data_capacity() == 0;
+        let mut live_ready = false;
         match charge {
             Charge::Control => self.control_frames -= 1,
-            Charge::Data(bytes) => {
+            Charge::Replay(bytes) => {
                 self.data_bytes -= bytes;
                 self.data_frames -= 1;
             }
+            Charge::Live { term, bytes } => {
+                let live_was_full = self.live_capacity(term) == 0;
+                self.data_bytes -= bytes;
+                self.data_frames -= 1;
+                let live = self.live.get_mut(&term).expect("charged live output");
+                live.bytes -= bytes;
+                live.frames -= 1;
+                if live.frames == 0 {
+                    self.live.remove(&term);
+                }
+                live_ready = live_was_full && self.live_capacity(term) != 0;
+            }
         }
+        live_ready || (data_was_full && self.data_capacity() != 0)
     }
 }
 
@@ -67,31 +128,16 @@ impl Outbox {
 
     pub(super) fn push(&self, frame: HolderFrame, charge: Charge) -> bool {
         let mut queue = self.queue.lock().unwrap();
-        if queue.closed {
+        if queue.closed || !queue.reserve(charge) {
             return false;
-        }
-        match charge {
-            Charge::Control if queue.control_frames < CONTROL_FRAMES => queue.control_frames += 1,
-            Charge::Data(bytes)
-                if bytes <= OUTPUT_QUEUE_BYTES - queue.data_bytes
-                    && queue.data_frames < DATA_FRAMES =>
-            {
-                queue.data_frames += 1;
-                queue.data_bytes += bytes;
-            }
-            _ => return false,
         }
         queue.entries.push_back(Entry { frame, charge });
         self.ready.notify_one();
         true
     }
 
-    pub(super) fn data_capacity(&self) -> usize {
-        let queue = self.queue.lock().unwrap();
-        if queue.closed || queue.data_frames == DATA_FRAMES {
-            return 0;
-        }
-        OUTPUT_QUEUE_BYTES - queue.data_bytes
+    pub(super) fn live_capacity(&self, term: TermId) -> usize {
+        self.queue.lock().unwrap().live_capacity(term)
     }
 
     pub(super) fn close(&self, mode: CloseMode) {
@@ -141,8 +187,7 @@ impl Outbox {
             };
             write_frame(writer, &entry.frame).await?;
             // A frame in a blocked socket write still occupies its queue budget.
-            self.queue.lock().unwrap().release(entry.charge);
-            if matches!(entry.charge, Charge::Data(_)) {
+            if self.queue.lock().unwrap().release(entry.charge) {
                 self.activity.notify_waiters();
             }
         }
@@ -171,5 +216,29 @@ impl Request {
             },
             charge,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::RAW_TAIL_BYTES;
+
+    #[test]
+    fn live_flood_leaves_capacity_for_other_pty_and_replay() {
+        let busy = TermId(1);
+        let quiet = TermId(2);
+        let mut queue = Queue::default();
+        let flood = Charge::Live {
+            term: busy,
+            bytes: LIVE_BYTES_PER_TERM,
+        };
+        assert!(queue.reserve(flood));
+        assert_eq!(queue.live_capacity(busy), 0);
+        assert_eq!(queue.live_capacity(quiet), LIVE_BYTES_PER_TERM);
+        assert!(queue.reserve(Charge::Replay(RAW_TAIL_BYTES)));
+        assert_eq!(queue.live_capacity(busy), 0);
+        assert!(queue.release(flood));
+        assert_eq!(queue.live_capacity(busy), LIVE_BYTES_PER_TERM);
     }
 }

@@ -15,8 +15,8 @@ use crate::protocol::{
     TerminationReceipt, WriteKind, WriteSegment,
 };
 use crate::vt::{
-    IncompleteReason, ScreenSnapshot, ScrollbackPage, TermEvent, TermMeta, Vt, VtCheckpoint,
-    VtSnapshot,
+    IncompleteReason, KeyAction, KeyCode, KeyEvent, ScreenSnapshot, ScrollbackPage, TermEvent,
+    TermMeta, Vt, VtBackendError, VtBackendKind, VtCheckpoint, VtInput, VtSnapshot,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +55,8 @@ pub enum TermError {
     InputTooLarge,
     #[error("terminal timing option is outside the supported range")]
     InvalidDuration,
+    #[error(transparent)]
+    VtBackend(#[from] VtBackendError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -92,6 +94,7 @@ pub enum KeyInput {
     Enter,
     Escape,
     Backspace,
+    Terminal(VtInput),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,6 +107,14 @@ pub enum DeliveryMode {
 pub struct TermOptions {
     pub draft_wait_timeout: Duration,
     pub draft_idle_window: Duration,
+    pub vt_backend: VtBackendKind,
+}
+
+impl TermOptions {
+    pub fn with_vt_backend(mut self, backend: VtBackendKind) -> Self {
+        self.vt_backend = backend;
+        self
+    }
 }
 
 impl Default for TermOptions {
@@ -111,6 +122,7 @@ impl Default for TermOptions {
         Self {
             draft_wait_timeout: Duration::from_secs(60),
             draft_idle_window: Duration::from_secs(2),
+            vt_backend: VtBackendKind::default(),
         }
     }
 }
@@ -312,7 +324,12 @@ impl Engine {
         let (query_tx, query_rx) = mpsc::channel(128);
         let term = Arc::new(Terminal {
             id: info.id,
-            live: Mutex::new(Live::restore(self.generation, info, checkpoint)),
+            live: Mutex::new(Live::restore(
+                self.generation,
+                self.options.vt_backend,
+                info,
+                checkpoint,
+            )?),
             action: AsyncMutex::new(()),
             updates: watch::channel(()).0,
             frames: broadcast::channel(128).0,
@@ -421,9 +438,18 @@ struct Live {
 }
 
 impl Live {
-    fn restore(generation: u64, mut info: TermInfo, checkpoint: Option<TermCheckpoint>) -> Self {
+    fn restore(
+        generation: u64,
+        backend: VtBackendKind,
+        mut info: TermInfo,
+        checkpoint: Option<TermCheckpoint>,
+    ) -> Result<Self, TermError> {
+        let backend_changed = checkpoint
+            .as_ref()
+            .is_some_and(|cp| cp.parser.backend() != backend);
         let restored = checkpoint.and_then(|cp| {
             if cp.generation != generation
+                || cp.parser.backend() != backend
                 || cp.info.identity != info.identity
                 || cp.info.layout_epoch != info.layout_epoch
                 || cp.info.raw_offset > info.raw_offset
@@ -437,14 +463,16 @@ impl Live {
             info.foreground_pgid = cp.info.foreground_pgid;
             Some(vt)
         });
-        let vt = restored.unwrap_or_else(|| {
-            let mut vt = Vt::new(info.size);
-            if info.raw_offset != 0 || info.layout_epoch != 0 {
+        let vt = if let Some(restored) = restored {
+            restored
+        } else {
+            let mut vt = Vt::with_backend(info.size, backend)?;
+            if backend_changed || info.raw_offset != 0 || info.layout_epoch != 0 {
                 vt.mark_gap(IncompleteReason::ScreenGap);
             }
             vt
-        });
-        Self {
+        };
+        Ok(Self {
             info,
             vt,
             viewers: HashMap::new(),
@@ -454,7 +482,7 @@ impl Live {
             last_draft_input: None,
             secret_epoch: 0,
             replay_gap: None,
-        }
+        })
     }
 
     fn viewer(&self, viewer: ViewerId, generation: u64) -> Result<Viewer, TermError> {
@@ -538,8 +566,13 @@ impl Terminal {
         if live.vt.raw_offset() != offset {
             self.apply_gap(&mut live, offset, None);
         }
+        let continuous = live.vt.is_continuous();
         let update = live.vt.feed(bytes);
         live.info.raw_offset = live.vt.raw_offset();
+        if continuous && !live.vt.is_continuous() {
+            let _ = self.events.send(EngineEvent::ScreenGap);
+            let _ = self.frames.send(AttachFrame::ResyncRequired);
+        }
         if !update.filtered.is_empty() {
             let _ = self.frames.send(AttachFrame::Data {
                 stream_offset: update.stream_offset,
@@ -560,11 +593,14 @@ impl Terminal {
     fn update_info(&self, mut info: TermInfo) {
         let mut live = self.live.lock().expect("terminal state");
         if info.layout_epoch > live.info.layout_epoch && info.size.is_valid() {
+            let continuous = live.vt.is_continuous();
             if live.vt.raw_offset() != info.raw_offset {
                 live.vt.mark_gap(IncompleteReason::ScreenGap);
-                let _ = self.events.send(EngineEvent::ScreenGap);
             }
             live.vt.resize(info.size);
+            if continuous && !live.vt.is_continuous() {
+                let _ = self.events.send(EngineEvent::ScreenGap);
+            }
             let _ = self.frames.send(AttachFrame::ResyncRequired);
         }
         if live.info.echo_enabled && !info.echo_enabled {
@@ -671,7 +707,7 @@ impl TermHandle {
                 if !live.vt.is_continuous() {
                     return Err(TermError::ScreenGap);
                 }
-                if let Some(snapshot) = live.vt.snapshot() {
+                if let Some(snapshot) = live.vt.try_snapshot()? {
                     live.attachment_gen = next(live.attachment_gen)?;
                     let current = Viewer {
                         id: viewer,
@@ -820,47 +856,22 @@ impl TermHandle {
         owner_epoch: u64,
         keys: &[KeyInput],
     ) -> Result<SendOutcome, TermError> {
-        let mut bytes = Vec::new();
-        let mut committed = None;
-        for key in keys {
-            match key {
-                KeyInput::Bytes(text) => {
-                    if bytes.len().saturating_add(text.len()) > MAX_WRITE_BYTES {
-                        return Err(TermError::InputTooLarge);
-                    }
-                    bytes.extend_from_slice(text);
-                    committed = Some(false);
-                }
-                KeyInput::Enter => {
-                    bytes.push(b'\r');
-                    committed = Some(true);
-                }
-                KeyInput::Escape => {
-                    bytes.push(0x1b);
-                    committed = Some(false);
-                }
-                KeyInput::Backspace => {
-                    bytes.push(0x7f);
-                    committed = Some(false);
-                }
-            }
-            if bytes.len() > MAX_WRITE_BYTES {
-                return Err(TermError::InputTooLarge);
-            }
-        }
         let (id, response) = {
             let _action = self.term.action.lock().await;
             let mut live = self.term.live.lock().expect("terminal state");
             live.controller(viewer, attachment_gen, owner_epoch)?;
-            let Some(committed) = committed else {
+            let (bytes, committed) = encode_keys(&mut live.vt, keys)?;
+            if bytes.is_empty() {
                 return Ok(SendOutcome::Written);
-            };
+            }
             let (id, command) = live.write(
                 WriteKind::Controller,
                 vec![WriteSegment { bytes, delay_ms: 0 }],
             )?;
             let response = self.engine.rpc().submit(command)?;
-            live.last_draft_input = (!committed).then(Instant::now);
+            if let Some(committed) = committed {
+                live.last_draft_input = (!committed).then(Instant::now);
+            }
             self.term.updates.send_replace(());
             (id, response)
         };
@@ -906,7 +917,7 @@ impl TermHandle {
                 if let Some(until) = active_until.filter(|until| *until > now) {
                     Injection::Wait(until.min(deadline))
                 } else {
-                    let segments = injected_segments(text, live.vt.bracketed_paste(), mode);
+                    let segments = injected_segments(text, &mut live.vt, mode)?;
                     let (id, request) = live.write(WriteKind::Injection, segments)?;
                     Injection::Write(id, self.engine.rpc().submit(request)?)
                 }
@@ -1000,7 +1011,65 @@ fn cancellation(live: &Live, owner_epoch: u64, secret_epoch: u64) -> Option<Canc
     }
 }
 
-fn injected_segments(text: &str, bracket: bool, mode: DeliveryMode) -> Vec<WriteSegment> {
+fn encode_keys(vt: &mut Vt, keys: &[KeyInput]) -> Result<(Vec<u8>, Option<bool>), TermError> {
+    let mut bytes = Vec::new();
+    let mut committed = None;
+    for group in keys.chunk_by(|left, right| {
+        matches!(left, KeyInput::Bytes(_)) == matches!(right, KeyInput::Bytes(_))
+    }) {
+        if matches!(group[0], KeyInput::Bytes(_)) {
+            for input in group {
+                if let KeyInput::Bytes(raw) = input {
+                    append_input(&mut bytes, raw)?;
+                    if !raw.is_empty() {
+                        committed = Some(false);
+                    }
+                }
+            }
+            continue;
+        }
+        let mut inputs = Vec::with_capacity(group.len());
+        for input in group {
+            let event = match input {
+                KeyInput::Enter => VtInput::Key(KeyEvent::press(KeyCode::Enter)),
+                KeyInput::Escape => VtInput::Key(KeyEvent::press(KeyCode::Escape)),
+                KeyInput::Backspace => VtInput::Key(KeyEvent::press(KeyCode::Backspace)),
+                KeyInput::Terminal(event) => *event,
+                KeyInput::Bytes(_) => unreachable!(),
+            };
+            inputs.push(event);
+        }
+        if !vt.is_continuous() {
+            return Err(TermError::ScreenGap);
+        }
+        let encoded = vt.encode_input(&inputs)?;
+        if !encoded.is_empty() {
+            append_input(&mut bytes, &encoded)?;
+            if let Some(key) = inputs.iter().rev().find_map(|input| match input {
+                VtInput::Key(key) if key.action != KeyAction::Release => Some(key),
+                _ => None,
+            }) {
+                committed = Some(key.code == KeyCode::Enter);
+            }
+        }
+    }
+    Ok((bytes, committed))
+}
+
+fn append_input(output: &mut Vec<u8>, input: &[u8]) -> Result<(), TermError> {
+    if output.len().saturating_add(input.len()) > MAX_WRITE_BYTES {
+        return Err(TermError::InputTooLarge);
+    }
+    output.extend_from_slice(input);
+    Ok(())
+}
+
+fn injected_segments(
+    text: &str,
+    vt: &mut Vt,
+    mode: DeliveryMode,
+) -> Result<Vec<WriteSegment>, TermError> {
+    let bracket = vt.bracketed_paste();
     let mut bytes = Vec::new();
     if bracket {
         bytes.extend_from_slice(b"\x1b[200~");
@@ -1011,12 +1080,20 @@ fn injected_segments(text: &str, bracket: bool, mode: DeliveryMode) -> Vec<Write
     }
     let mut segments = vec![WriteSegment { delay_ms: 0, bytes }];
     if let DeliveryMode::PasteAndEnter { paste_gap } = mode {
+        if !vt.is_continuous() {
+            return Err(TermError::ScreenGap);
+        }
+        let enter = vt.encode_input(&[VtInput::Key(KeyEvent::press(KeyCode::Enter))])?;
+        if segments[0].bytes.len().saturating_add(enter.len()) > MAX_WRITE_BYTES {
+            return Err(TermError::InputTooLarge);
+        }
         segments.push(WriteSegment {
-            delay_ms: u64::try_from(paste_gap.as_millis()).unwrap_or(u64::MAX),
-            bytes: vec![b'\r'],
+            delay_ms: u64::try_from(paste_gap.as_millis())
+                .map_err(|_| TermError::InvalidDuration)?,
+            bytes: enter,
         });
     }
-    segments
+    Ok(segments)
 }
 
 async fn finish_write(

@@ -582,6 +582,7 @@ async fn service_terminal(core: Arc<Core>, term: TermId, master: AsyncFd<File>) 
     let mut tick = time::interval(REAP_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
+        tokio::task::consume_budget().await;
         let changed = core.activity.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();

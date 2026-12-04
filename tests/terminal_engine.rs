@@ -214,6 +214,7 @@ async fn reconnect_and_secret_input_preserve_the_human_draft() {
     let fixture = Fixture::start(TermOptions {
         draft_idle_window: Duration::from_secs(10),
         draft_wait_timeout: Duration::from_secs(1),
+        ..TermOptions::default()
     })
     .await;
     let secret = fixture.path("secret");

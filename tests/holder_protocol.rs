@@ -671,7 +671,7 @@ async fn hard_kill_reaps_xnu_pty_with_backpressured_output() {
         trap '' TERM
         blocks=0
         while :; do
-            /usr/bin/head -c 1048576 /dev/zero
+            /usr/bin/head -c 4096 /dev/zero
             blocks=$((blocks + 1))
             printf '%d\n' "$blocks" > "$1"
         done

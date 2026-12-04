@@ -1,5 +1,15 @@
 //! Authority for terminal rendering, queries, and the filtered Viewer stream.
+//!
+//! Builds without `ghostty-vt` use the pure Rust backend. Enabling the feature
+//! adds Ghostty and makes it the default. [`Vt::with_backend`] lets an embedding
+//! host choose either enabled backend explicitly. The Ghostty Rust binding uses
+//! the prebuilt XCFramework on Apple platforms and Zig 0.17 on Linux. The safe
+//! native handles remain on dedicated worker threads.
+//!
+//! Backend selection is recorded in checkpoints. The framing, OSC policy and
+//! Viewer-side query suppression apply regardless of which backend is selected.
 
+mod backend;
 mod framer;
 mod render;
 
@@ -9,10 +19,14 @@ use self::framer::Framer;
 use self::render::Renderer;
 use crate::PtySize;
 
-const CHECKPOINT_VERSION: u8 = 1;
+const CHECKPOINT_VERSION: u8 = 2;
 const CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
 const CHECKPOINT_ACTIONS: usize = 65_536;
 
+pub use backend::{
+    KeyAction, KeyCode, KeyEvent, KeyModifiers, MouseAction, MouseButton, MouseEvent,
+    VtBackendError, VtBackendKind, VtInput, VtRenderDamage, VtRenderRow,
+};
 pub use vt100::{Color, CursorStyle, MouseProtocolEncoding, MouseProtocolMode};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -158,6 +172,20 @@ pub struct VtSnapshot {
     pub ansi: Vec<u8>,
 }
 
+/// Owned rows changed since the previous render update. Full snapshots are independent.
+/// The cursor and input modes are included even if no cells changed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VtRenderUpdate {
+    pub size: PtySize,
+    pub stream_offset: u64,
+    pub alt_screen: bool,
+    pub damage: VtRenderDamage,
+    pub rows: Vec<VtRenderRow>,
+    pub cursor: ScreenCursor,
+    pub input_modes: InputModes,
+    pub display_metrics: DisplayMetrics,
+}
+
 #[derive(Default)]
 pub struct VtUpdate {
     /// Offset at the start of `filtered` in the Viewer stream.
@@ -174,9 +202,17 @@ pub struct VtUpdate {
 #[serde(deny_unknown_fields)]
 pub struct VtCheckpoint {
     version: u8,
+    backend: VtBackendKind,
     initial_size: PtySize,
     tape: Vec<u8>,
     actions: Vec<CheckpointAction>,
+    history_start: u64,
+}
+
+impl VtCheckpoint {
+    pub fn backend(&self) -> VtBackendKind {
+        self.backend
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -200,9 +236,12 @@ pub enum VtRestoreError {
     Limit,
     #[error("invalid VT checkpoint size or action offset")]
     Invalid,
+    #[error(transparent)]
+    Backend(#[from] VtBackendError),
 }
 
 pub struct Vt {
+    kind: VtBackendKind,
     framer: Framer,
     renderer: Renderer,
     raw_offset: u64,
@@ -214,21 +253,43 @@ impl Vt {
     /// Starts an authority at raw offset zero with a validated terminal size.
     ///
     /// # Panics
-    /// Panics when `size` is outside the supported range.
+    /// Panics if `size` is invalid or the default backend fails to initialize.
+    /// Use [`Vt::try_new`] to handle these errors explicitly.
     pub fn new(size: PtySize) -> Self {
-        assert!(size.is_valid(), "invalid VT size");
-        Self {
+        Self::try_new(size).expect("initialize default terminal backend")
+    }
+
+    pub fn try_new(size: PtySize) -> Result<Self, VtBackendError> {
+        Self::with_backend(size, VtBackendKind::default())
+    }
+
+    pub fn with_backend(size: PtySize, backend: VtBackendKind) -> Result<Self, VtBackendError> {
+        if !size.is_valid() {
+            return Err(VtBackendError::InvalidSize);
+        }
+        Ok(Self {
+            kind: backend,
             framer: Framer::default(),
-            renderer: Renderer::new(size),
+            renderer: Renderer::new(size, backend)?,
             raw_offset: 0,
             checkpoint: Some(VtCheckpoint {
                 version: CHECKPOINT_VERSION,
+                backend,
                 initial_size: size,
                 tape: Vec::new(),
                 actions: Vec::new(),
+                history_start: 0,
             }),
             gap: None,
-        }
+        })
+    }
+
+    pub fn backend(&self) -> VtBackendKind {
+        self.kind
+    }
+
+    pub fn encode_input(&mut self, input: &[VtInput]) -> Result<Vec<u8>, VtBackendError> {
+        self.renderer.encode_input(input)
     }
 
     /// Reconstructs a checkpoint without re-emitting any historical terminal reply.
@@ -243,7 +304,7 @@ impl Vt {
         if !checkpoint.initial_size.is_valid() {
             return Err(VtRestoreError::Invalid);
         }
-        let mut vt = Self::new(checkpoint.initial_size);
+        let mut vt = Self::with_backend(checkpoint.initial_size, checkpoint.backend)?;
         vt.checkpoint = None;
         let mut start = 0;
         for event in &checkpoint.actions {
@@ -263,13 +324,23 @@ impl Vt {
             start = event.offset;
         }
         vt.advance(&checkpoint.tape[start..], false);
+        if !vt.is_continuous() {
+            return Err(VtRestoreError::Invalid);
+        }
+        vt.renderer
+            .restore_history_start(checkpoint.history_start)?;
         vt.checkpoint = Some(checkpoint);
         Ok(vt)
     }
 
     /// Returns a complete recovery tape when continuous history fits the replay budget.
     pub fn checkpoint(&self) -> Option<VtCheckpoint> {
-        self.checkpoint.clone()
+        if !self.is_continuous() {
+            return None;
+        }
+        let mut checkpoint = self.checkpoint.clone()?;
+        checkpoint.history_start = self.renderer.history_start().ok()?;
+        Some(checkpoint)
     }
 
     pub fn raw_offset(&self) -> u64 {
@@ -285,11 +356,11 @@ impl Vt {
     }
 
     pub fn is_continuous(&self) -> bool {
-        self.gap.is_none()
+        self.gap.is_none() && !self.renderer.failed()
     }
 
     pub fn at_ground(&self) -> bool {
-        self.is_continuous() && self.framer.at_ground()
+        self.is_continuous() && self.framer.at_ground() && self.renderer.can_snapshot()
     }
 
     /// Updates the PTY geometry used by the authority and its query replies.
@@ -351,12 +422,31 @@ impl Vt {
     }
 
     pub fn snapshot(&self) -> Option<VtSnapshot> {
-        self.at_ground().then(|| self.renderer.snapshot())
+        self.try_snapshot().ok().flatten()
+    }
+
+    pub fn try_snapshot(&self) -> Result<Option<VtSnapshot>, VtBackendError> {
+        self.at_ground()
+            .then(|| self.renderer.snapshot())
+            .transpose()
+    }
+
+    pub fn render_update(&mut self) -> Result<Option<VtRenderUpdate>, VtBackendError> {
+        if !self.at_ground() {
+            return Ok(None);
+        }
+        self.renderer.render_update()
     }
 
     pub fn read_screen(&self, history_lines: usize) -> ScreenSnapshot {
-        self.renderer
-            .read_screen(self.raw_offset, self.gap, history_lines)
+        self.renderer.read_screen(
+            self.raw_offset,
+            self.gap.or(self
+                .renderer
+                .failed()
+                .then_some(IncompleteReason::ScreenGap)),
+            history_lines,
+        )
     }
 
     pub fn fetch_scrollback(&self, before_line: u64, limit: usize) -> ScrollbackPage {
@@ -378,6 +468,12 @@ impl Vt {
             self.framer.advance(bytes, |token| {
                 renderer.consume(token, output.as_deref_mut());
             });
+            renderer.flush(output);
+            if self.renderer.failed() {
+                self.mark_gap(IncompleteReason::ScreenGap);
+                update.filtered.clear();
+                update.responses.clear();
+            }
         }
         update
     }

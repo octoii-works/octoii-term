@@ -10,4 +10,17 @@ Hosts can call `run_holder_main(HolderLaunchConfig)` from a dedicated entry poin
 
 The `process` module also exposes the local PTY launch path with a verified directory and an optional fork-time callback. A closure belongs to the process that forks and cannot be serialized over the holder socket.
 
+## VT backends
+
+The default feature set uses the Rust VT backend and builds without Zig. Enable `ghostty-vt` to use the `libghostty-vt` 1.0.1 backend. Apple targets use its prebuilt XCFramework. Building the feature on Linux requires Zig 0.17. `TermOptions::with_vt_backend` selects either backend explicitly in a feature build. Both backends use the same terminal query, filtering, attachment, and checkpoint contracts.
+
+Run the shared VT differential suite and sequential performance fixtures with:
+
+```sh
+cargo test --locked --features ghostty-vt --test vt_differential
+cargo test --locked --release --features ghostty-vt --test vt_performance -- --ignored --nocapture --test-threads=1
+```
+
+The performance fixtures report 100 MB output throughput, synchronized-render dirty rows, and key-to-echo p99 across 19 interactive PTYs under an independent output flood. Each busy PTY has a separate 128 KiB live-output budget inside the holder's global 8 MiB queue. Replay remains eligible for the full retained tail.
+
 Licensed under either [Apache 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.

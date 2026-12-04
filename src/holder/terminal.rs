@@ -177,7 +177,7 @@ impl Terminal {
         let charge = if bytes.is_empty() {
             Charge::Control
         } else {
-            Charge::Data(bytes.len())
+            Charge::Replay(bytes.len())
         };
         let reply = Reply::Replay {
             info: self.info.clone(),
@@ -308,18 +308,20 @@ impl Terminal {
                 "terminal already has a pending kill".into(),
             )));
         }
-        let Some(deadline) = Instant::now().checked_add(Duration::from_millis(grace_ms)) else {
-            return request.reply(Err(Reject::Invalid(
-                "invalid termination grace period".into(),
-            )));
+        let (signal, deadline) = if grace_ms == 0 {
+            (ProcessSignal::Kill, None)
+        } else {
+            let Some(deadline) = Instant::now().checked_add(Duration::from_millis(grace_ms)) else {
+                return request.reply(Err(Reject::Invalid(
+                    "invalid termination grace period".into(),
+                )));
+            };
+            (ProcessSignal::Terminate, Some(deadline))
         };
-        if let Err(error) = self.signal(ProcessSignal::Terminate) {
+        if let Err(error) = self.signal(signal) {
             return request.reply(Err(error));
         }
-        self.kill = Some(PendingKill {
-            request,
-            deadline: Some(deadline),
-        });
+        self.kill = Some(PendingKill { request, deadline });
         self.cancel_writes(CancelReason::Explicit);
     }
 
@@ -433,7 +435,7 @@ impl Terminal {
             Output::Closed => 0,
         };
         match outbox.filter(|_| self.subscribed) {
-            Some(outbox) => limit.min(outbox.data_capacity()),
+            Some(outbox) => limit.min(outbox.live_capacity(self.info.id)),
             None => limit,
         }
     }
@@ -480,7 +482,13 @@ impl Terminal {
                 offset,
                 bytes: bytes.to_vec(),
             };
-            if !outbox.push(frame, Charge::Data(len)) {
+            if !outbox.push(
+                frame,
+                Charge::Live {
+                    term: self.info.id,
+                    bytes: len,
+                },
+            ) {
                 // A closing connection may lose the frame. The raw tail already contains it.
                 outbox.close(CloseMode::DiscardData);
             }

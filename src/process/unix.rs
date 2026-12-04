@@ -192,7 +192,14 @@ impl PtyProcess {
         // still pins this PTY session. Fallibility here cannot prevent cleanup
         // of the owned group or XNU's mandatory hard-exit drain release.
         self.signal_separate_foreground(raw_signal);
-        signal_group(pgid, raw_signal)?;
+        if let Err(error) = signal_group(pgid, raw_signal) {
+            // XNU can report EPERM when the live leader becomes a zombie during delivery.
+            if error.kind() != io::ErrorKind::PermissionDenied
+                || !observe_exit(pgid, libc::WNOHANG)?
+            {
+                return Err(error.into());
+            }
+        }
         #[cfg(target_os = "macos")]
         if signal == ProcessSignal::Kill && matches!(self.forced_exit, ForcedExit::None) {
             self.forced_exit = ForcedExit::Pending;
@@ -225,9 +232,15 @@ impl PtyProcess {
             return Ok(None);
         }
 
-        // The unreaped session leader pins the number of the startup group.
-        verify_identity(self.identity, &snapshot_for_child(pgid)?)?;
-        signal_group(pgid, libc::SIGKILL)?;
+        // The observed exit proves the owned child can be reaped. Group cleanup requires a
+        // matching identity; the termination receipt leaves descendants unconfirmed.
+        if let Ok(snapshot) = snapshot_for_child(pgid)
+            && verify_identity(self.identity, &snapshot).is_ok()
+            && let Err(error) = signal_group(pgid, libc::SIGKILL)
+            && error.kind() != io::ErrorKind::PermissionDenied
+        {
+            return Err(error.into());
+        }
         let status = self.child.wait()?;
         Ok(Some(self.record_exit(status)))
     }
