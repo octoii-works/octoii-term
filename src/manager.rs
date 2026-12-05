@@ -192,6 +192,7 @@ pub struct TerminalAttachment {
     pub snapshot: VtSnapshot,
     pub attachment_gen: u64,
     pub owner_epoch: Option<u64>,
+    initial_tail: Option<AttachFrame>,
     frames: broadcast::Receiver<AttachFrame>,
     authorization: watch::Receiver<()>,
     resync: bool,
@@ -201,6 +202,10 @@ impl TerminalAttachment {
     pub async fn next_frame(&mut self) -> Option<AttachFrame> {
         if self.resync {
             return None;
+        }
+        if let Some(tail) = self.initial_tail.take() {
+            self.authorization.has_changed().ok()?;
+            return Some(tail);
         }
         let frame = tokio::select! {
             biased;
@@ -486,6 +491,7 @@ impl Engine {
     pub(crate) fn disconnected(&self, state: TermState) {
         for term in self.terms.lock().expect("terminal table").values() {
             let mut live = term.live.lock().expect("terminal state");
+            live.ground = None;
             live.screens = None;
             if matches!(live.info.state, TermState::Running) {
                 live.info.state = state;
@@ -515,6 +521,43 @@ struct ViewerAuthorization {
     _active: watch::Sender<()>,
 }
 
+const MAX_ATTACH_TAIL: usize = 1024 * 1024;
+
+struct GroundResume {
+    snapshot: VtSnapshot,
+    tail: Vec<u8>,
+}
+
+impl GroundResume {
+    fn append(&mut self, update: &crate::vt::VtUpdate) -> bool {
+        let next = self
+            .snapshot
+            .stream_offset
+            .saturating_add(self.tail.len() as u64);
+        let Some(offset) = next
+            .checked_sub(update.stream_offset)
+            .and_then(|offset| usize::try_from(offset).ok())
+        else {
+            return false;
+        };
+        let Some(bytes) = update.filtered.get(offset..) else {
+            return false;
+        };
+        if bytes.len() > MAX_ATTACH_TAIL.saturating_sub(self.tail.len()) {
+            return false;
+        }
+        self.tail.extend_from_slice(bytes);
+        true
+    }
+
+    fn prelude(&self) -> Option<AttachFrame> {
+        (!self.tail.is_empty()).then(|| AttachFrame::Data {
+            stream_offset: self.snapshot.stream_offset,
+            bytes: self.tail.clone(),
+        })
+    }
+}
+
 struct Live {
     info: TermInfo,
     vt: Vt,
@@ -525,6 +568,8 @@ struct Live {
     last_draft_input: Option<Instant>,
     secret_epoch: u64,
     replay_gap: Option<ReplayGap>,
+    waiting_ground: usize,
+    ground: Option<GroundResume>,
     screens: Option<ScreenObservations>,
 }
 
@@ -573,6 +618,8 @@ impl Live {
             last_draft_input: None,
             secret_epoch: 0,
             replay_gap: None,
+            waiting_ground: 0,
+            ground: None,
             screens: None,
         })
     }
@@ -646,6 +693,7 @@ impl Terminal {
     }
 
     fn apply_gap(&self, live: &mut Live, resumed_at: u64, replay_gap: Option<ReplayGap>) {
+        live.ground = None;
         live.screens = None;
         live.vt.skip_to(resumed_at);
         if let Some(gap) = replay_gap {
@@ -667,23 +715,42 @@ impl Terminal {
             self.apply_gap(&mut live, offset, None);
         }
         let continuous = live.vt.is_continuous();
+        let request_checkpoint = live.waiting_ground != 0 && live.ground.is_none();
+        let mut checkpoint = None;
+        let capture = request_checkpoint.then_some(&mut checkpoint);
         let Live { vt, screens, .. } = &mut *live;
         let update = if let Some(screens) = screens
             && screens.has_room()
         {
             let mut remaining = MAX_PENDING_SCREENS;
-            vt.feed_observing(
+            vt.feed_with_checkpoint(
                 bytes,
                 Some(&mut |state, text| {
                     remaining -= 1;
                     screens.record(ScreenBoundary::Status(state), text) && remaining != 0
                 }),
+                capture,
             )
         } else {
-            vt.feed(bytes)
+            vt.feed_with_checkpoint(bytes, None, capture)
         };
         if !live.vt.is_continuous() {
             live.screens = None;
+            live.ground = None;
+        } else {
+            if let Some(snapshot) = checkpoint {
+                live.ground = Some(GroundResume {
+                    snapshot,
+                    tail: Vec::new(),
+                });
+            }
+            if live
+                .ground
+                .as_mut()
+                .is_some_and(|ground| !ground.append(&update))
+            {
+                live.ground = None;
+            }
         }
         live.info.raw_offset = live.vt.raw_offset();
         if continuous && !live.vt.is_continuous() {
@@ -714,6 +781,7 @@ impl Terminal {
             if live.vt.raw_offset() != info.raw_offset {
                 live.vt.mark_gap(IncompleteReason::ScreenGap);
             }
+            live.ground = None;
             live.vt.resize(info.size);
             if continuous && !live.vt.is_continuous() {
                 let _ = self.events.send(EngineEvent::ScreenGap);
@@ -755,6 +823,7 @@ impl Terminal {
             let _ = self.events.send(EngineEvent::Lifecycle(info.state));
         }
         if matches!(info.state, TermState::Exited(exit) if exit.output_discarded) {
+            live.ground = None;
             live.vt.mark_gap(IncompleteReason::ScreenGap);
             let _ = self.events.send(EngineEvent::ScreenGap);
             let _ = self.frames.send(AttachFrame::ResyncRequired);
@@ -788,6 +857,18 @@ async fn answer_queries(
         };
         if !success {
             let _ = term.events.send(EngineEvent::QueryResponseFailed);
+        }
+    }
+}
+
+struct GroundWait<'a>(&'a Terminal);
+
+impl Drop for GroundWait<'_> {
+    fn drop(&mut self) {
+        let mut live = self.0.live.lock().expect("terminal state");
+        live.waiting_ground -= 1;
+        if live.waiting_ground == 0 {
+            live.ground = None;
         }
     }
 }
@@ -834,6 +915,7 @@ impl TermHandle {
         role: ViewerRole,
     ) -> Result<TerminalAttachment, TermError> {
         let mut updates = self.term.updates.subscribe();
+        let mut waiting = None;
         loop {
             let action = self.term.action.lock().await;
             let staged = {
@@ -841,7 +923,16 @@ impl TermHandle {
                 if !live.vt.is_continuous() {
                     return Err(TermError::ScreenGap);
                 }
-                if let Some(snapshot) = live.vt.try_snapshot()? {
+                let ready = live
+                    .vt
+                    .try_snapshot()?
+                    .map(|snapshot| (snapshot, None))
+                    .or_else(|| {
+                        live.ground
+                            .as_ref()
+                            .map(|resume| (resume.snapshot.clone(), resume.prelude()))
+                    });
+                if let Some((snapshot, initial_tail)) = ready {
                     live.attachment_gen = next(live.attachment_gen)?;
                     let current = Viewer {
                         id: viewer,
@@ -856,6 +947,7 @@ impl TermHandle {
                     };
                     Some((
                         snapshot,
+                        initial_tail,
                         self.term.frames.subscribe(),
                         current,
                         change_owner,
@@ -863,10 +955,14 @@ impl TermHandle {
                 } else if live.info.state != TermState::Running {
                     return Err(TermError::Ended);
                 } else {
+                    if waiting.is_none() {
+                        live.waiting_ground += 1;
+                        waiting = Some(GroundWait(&self.term));
+                    }
                     None
                 }
             };
-            if let Some((snapshot, frames, current, change_owner)) = staged {
+            if let Some((snapshot, initial_tail, frames, current, change_owner)) = staged {
                 let owner_epoch = if change_owner {
                     let owner = (role == ViewerRole::Controller).then_some(current);
                     let epoch = self.change_owner(owner).await?;
@@ -889,6 +985,7 @@ impl TermHandle {
                     );
                 return Ok(TerminalAttachment {
                     snapshot,
+                    initial_tail,
                     frames,
                     attachment_gen: current.generation,
                     owner_epoch,

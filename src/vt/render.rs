@@ -62,8 +62,9 @@ impl Renderer {
         bytes: &[u8],
         output: Option<&mut VtUpdate>,
         observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
+        ground: Option<&mut Option<VtSnapshot>>,
     ) {
-        dispatch_renderer!(self, advance(framer, bytes, output, observe))
+        dispatch_renderer!(self, advance(framer, bytes, output, observe, ground))
     }
 
     pub(super) fn settled_text(&self) -> Option<String> {
@@ -191,6 +192,7 @@ impl<B: VtBackend> Interpreter<B> {
         bytes: &[u8],
         mut output: Option<&mut VtUpdate>,
         mut observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
+        mut ground: Option<&mut Option<VtSnapshot>>,
     ) {
         framer.advance(bytes, |token| {
             if let Some(callback) = observe.as_mut()
@@ -204,7 +206,21 @@ impl<B: VtBackend> Interpreter<B> {
                     observe = None;
                 }
             }
+            // A socket read may contain both the synchronized-output reset and
+            // the next frame's start. An attaching viewer needs the boundary
+            // between them even when the read itself finishes mid-frame.
+            let boundary = ground.is_some() && matches!(token, Token::Csi(body)
+                if body.strip_prefix(b"?").and_then(|body| body.strip_suffix(b"l"))
+                    .is_some_and(|params| params.split(|byte| *byte == b';').any(|mode| decimal(mode) == Some(2026))));
             self.consume(token, output.as_deref_mut());
+            if boundary {
+                self.flush(output.as_deref_mut());
+                if self.can_snapshot() && let Ok(snapshot) = self.snapshot()
+                    && let Some(slot) = ground.take()
+                {
+                    *slot = Some(snapshot);
+                }
+            }
         });
         self.flush(output);
     }

@@ -12,8 +12,8 @@ use octoii_term::protocol::{
     Reply, WriteKind, WriteSegment, read_frame, write_frame,
 };
 use octoii_term::{
-    BOOTSTRAP_ACK, CancelReason, HolderAuthToken, SendOutcome, TermId, TermInfo, TermManager,
-    TermSpawnSpec, TermState,
+    AttachFrame, BOOTSTRAP_ACK, CancelReason, HolderAuthToken, SendOutcome, TermId, TermInfo,
+    TermManager, TermSpawnSpec, TermState, ViewerId, ViewerRole,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -816,6 +816,59 @@ async fn overflowing_the_observation_queue_preserves_the_first_sixteen() {
 }
 
 #[cfg(target_os = "macos")]
+#[tokio::test]
+async fn viewer_rejoins_at_the_ground_between_synchronized_pty_frames() {
+    let holder = Holder::launch().await;
+    let marker = holder.dir.path().join("continue");
+    let manager = TermManager::connect(&holder.socket, holder.token.clone())
+        .await
+        .unwrap();
+    let id = manager
+        .spawn(shell(
+            r#"printf '\033[?2026hfirst'
+           while [ ! -f "$1" ]; do sleep 0.01; done
+           printf '\033[?2026l\033[?2026hsecond'
+           sleep 1"#,
+            &[&marker],
+        ))
+        .await
+        .unwrap();
+    let term = manager.get(id).unwrap();
+    timeout(WAIT, async {
+        while term.info().raw_offset == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let attach = term.attach(ViewerId(11), ViewerRole::Observer);
+    tokio::pin!(attach);
+    tokio::select! {
+        biased;
+        _ = &mut attach => panic!("the first synchronized frame was still in progress"),
+        () = std::future::ready(()) => {}
+    }
+
+    std::fs::write(&marker, []).unwrap();
+    let mut viewer = timeout(WAIT, attach).await.unwrap().unwrap();
+    let mut screen = octoii_term::vt::Vt::new(viewer.snapshot.size);
+    screen.feed(&viewer.snapshot.ansi);
+    assert_eq!(screen.read_screen(0).visible_text.trim(), "first");
+    let frame = timeout(WAIT, viewer.next_frame()).await.unwrap().unwrap();
+    let AttachFrame::Data {
+        stream_offset,
+        bytes,
+    } = frame
+    else {
+        panic!("expected contiguous data after the seed")
+    };
+    assert_eq!(stream_offset, viewer.snapshot.stream_offset);
+    assert_eq!(bytes, b"\x1b[?2026hsecond");
+    drop(manager);
+    let peer = holder.attach().await;
+    holder.drain(peer).await;
+}
+
 #[tokio::test]
 async fn hard_kill_reaps_xnu_pty_with_backpressured_output() {
     let holder = Holder::launch().await;

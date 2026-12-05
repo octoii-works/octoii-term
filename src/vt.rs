@@ -352,7 +352,7 @@ impl Vt {
                 .tape
                 .get(start..event.offset)
                 .ok_or(VtRestoreError::Invalid)?;
-            vt.advance(input, false, None);
+            vt.advance(input, false, None, None);
             match event.action {
                 Action::Resize(size) if size.is_valid() => vt.renderer.resize(size),
                 Action::Resize(_) => return Err(VtRestoreError::Invalid),
@@ -363,7 +363,7 @@ impl Vt {
             }
             start = event.offset;
         }
-        vt.advance(&checkpoint.tape[start..], false, None);
+        vt.advance(&checkpoint.tape[start..], false, None, None);
         if !vt.is_continuous() {
             return Err(VtRestoreError::Invalid);
         }
@@ -459,6 +459,15 @@ impl Vt {
         bytes: &[u8],
         observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
     ) -> VtUpdate {
+        self.feed_with_checkpoint(bytes, observe, None)
+    }
+
+    pub(crate) fn feed_with_checkpoint(
+        &mut self,
+        bytes: &[u8],
+        observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
+        ground: Option<&mut Option<VtSnapshot>>,
+    ) -> VtUpdate {
         if let Some(checkpoint) = self.checkpoint.as_mut() {
             if bytes.len() > CHECKPOINT_BYTES - checkpoint.tape.len() {
                 self.checkpoint = None;
@@ -466,7 +475,7 @@ impl Vt {
                 checkpoint.tape.extend_from_slice(bytes);
             }
         }
-        self.advance(bytes, true, observe)
+        self.advance(bytes, true, observe, ground)
     }
 
     pub(crate) fn settled_text(&self) -> Option<String> {
@@ -512,6 +521,7 @@ impl Vt {
         bytes: &[u8],
         publish: bool,
         observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
+        ground: Option<&mut Option<VtSnapshot>>,
     ) -> VtUpdate {
         let mut update = VtUpdate {
             stream_offset: self.stream_offset(),
@@ -527,6 +537,7 @@ impl Vt {
                 bytes,
                 publish.then_some(&mut update),
                 observe,
+                ground,
             );
             if self.renderer.failed() {
                 self.mark_gap(IncompleteReason::ScreenGap);
@@ -578,6 +589,31 @@ mod tests {
         assert_eq!(vt.settled_text().as_deref(), Some("onetwothree"));
         vt.feed(b"\x1b[8mconcealed\x1b[0m");
         assert!(vt.settled_text().is_none());
+    }
+
+    #[test]
+    fn a_waiting_viewer_can_resume_between_synchronized_frames_in_one_read() {
+        let backends = [
+            VtBackendKind::Rust,
+            #[cfg(feature = "ghostty-vt")]
+            VtBackendKind::Ghostty,
+        ];
+        for backend in backends {
+            let mut vt = Vt::with_backend(PtySize::default(), backend).unwrap();
+            let mut checkpoint = None;
+            let update = vt.feed_with_checkpoint(
+                b"\x1b[?2026hfirst\x1b[?2026l\x1b[?2026hsecond",
+                None,
+                Some(&mut checkpoint),
+            );
+            assert!(vt.try_snapshot().unwrap().is_none());
+            let checkpoint = checkpoint.unwrap();
+            let offset = usize::try_from(checkpoint.stream_offset - update.stream_offset).unwrap();
+            assert_eq!(&update.filtered[offset..], b"\x1b[?2026hsecond");
+            let mut viewer = Vt::new(checkpoint.size);
+            viewer.feed(&checkpoint.ansi);
+            assert_eq!(viewer.read_screen(0).visible_text.trim(), "first");
+        }
     }
 
     #[test]
