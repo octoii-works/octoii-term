@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 description = "A persistent PTY holder and authoritative terminal engine"
+readme = "README.md"
+repository = "https://github.com/octoii-works/octoii-term"
+keywords = ["terminal", "pty", "vt", "multiplexer", "cli"]
+categories = ["command-line-interface", "development-tools"]
 
 [features]
 default = []
