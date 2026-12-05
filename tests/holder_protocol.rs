@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::io::{self, BufRead, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};

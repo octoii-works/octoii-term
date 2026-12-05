@@ -8,6 +8,8 @@ mod manager;
 pub mod process;
 pub mod protocol;
 pub mod vt;
+#[cfg(windows)]
+mod windows;
 
 pub use protocol::{
     CancelReason, DescendantStatus, HolderAuthToken, HolderStats, HolderTermStats, ProcessExit,

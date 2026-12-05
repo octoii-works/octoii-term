@@ -1,6 +1,10 @@
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +12,13 @@ use std::time::Duration;
 
 use crate::holder::{self, SpawnPty};
 use crate::process::{self, PtyProcess};
-use crate::{BOOTSTRAP_ACK, HolderAuthToken, TermError, TermSpawnSpec};
+#[cfg(unix)]
+use crate::{BOOTSTRAP_ACK, HolderAuthToken};
+use crate::{TermError, TermSpawnSpec};
+
+#[cfg(windows)]
+#[path = "holder_main/windows.rs"]
+mod windows;
 
 pub(crate) const DEFAULT_IDLE_GRACE: Duration = Duration::from_secs(60);
 
@@ -89,28 +99,38 @@ pub fn run_holder_main(config: HolderLaunchConfig) -> Result<(), TermError> {
     if config.idle_grace.is_zero() {
         return Err(TermError::InvalidDuration);
     }
-    detach_session()?;
-    set_signal(libc::SIGHUP, libc::SIG_IGN)?;
-    set_signal(libc::SIGPIPE, libc::SIG_IGN)?;
-    set_signal(libc::SIGCHLD, libc::SIG_DFL)?;
+    #[cfg(unix)]
+    {
+        detach_session()?;
+        set_signal(libc::SIGHUP, libc::SIG_IGN)?;
+        set_signal(libc::SIGPIPE, libc::SIG_IGN)?;
+        set_signal(libc::SIGCHLD, libc::SIG_DFL)?;
+    }
+    #[cfg(windows)]
+    let provision = windows::Bootstrap::take()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    // Restrict the socket when it is first bound. Keep the launcher's umask for PTY children.
+    // Restrict the socket at bind, then restore the launcher's mask before spawning PTYs.
+    #[cfg(unix)]
     let mask = PrivateUmask::new();
     runtime.block_on(holder::run(
         config.socket,
         config.holder_gen,
         config.idle_grace,
+        #[cfg(unix)]
         move |token| {
             drop(mask);
             bootstrap(token)
         },
+        #[cfg(windows)]
+        move |token| provision.acknowledge(token),
         config.spawn,
     ))?;
     Ok(())
 }
 
+#[cfg(unix)]
 fn detach_session() -> io::Result<()> {
     // SAFETY: these calls refer to this dedicated process before runtime activity.
     if unsafe { libc::getsid(0) == libc::getpid() || libc::setsid() >= 0 } {
@@ -120,6 +140,7 @@ fn detach_session() -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn set_signal(signal: libc::c_int, action: libc::sighandler_t) -> io::Result<()> {
     // SAFETY: the caller supplies SIG_IGN or SIG_DFL for a valid POSIX signal.
     if unsafe { libc::signal(signal, action) } == libc::SIG_ERR {
@@ -129,8 +150,10 @@ fn set_signal(signal: libc::c_int, action: libc::sighandler_t) -> io::Result<()>
     }
 }
 
+#[cfg(unix)]
 struct PrivateUmask(libc::mode_t);
 
+#[cfg(unix)]
 impl PrivateUmask {
     fn new() -> Self {
         // SAFETY: mask changes are confined to the dedicated holder before serving requests.
@@ -138,6 +161,7 @@ impl PrivateUmask {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PrivateUmask {
     fn drop(&mut self) {
         // SAFETY: restore the exact process mask returned by umask during startup.
@@ -145,6 +169,7 @@ impl Drop for PrivateUmask {
     }
 }
 
+#[cfg(unix)]
 fn bootstrap(token: &HolderAuthToken) -> io::Result<()> {
     let null = null_above_stdio()?;
     let null_fd = null.as_raw_fd();
@@ -166,6 +191,7 @@ fn bootstrap(token: &HolderAuthToken) -> io::Result<()> {
     replace_fd(null_fd, libc::STDERR_FILENO)
 }
 
+#[cfg(unix)]
 fn null_above_stdio() -> io::Result<File> {
     let null = OpenOptions::new()
         .read(true)
@@ -189,6 +215,7 @@ fn null_above_stdio() -> io::Result<File> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) }.into())
 }
 
+#[cfg(unix)]
 fn replace_fd(source: RawFd, destination: RawFd) -> io::Result<()> {
     // SAFETY: the source is owned and remains open while dup2 redirects standard I/O.
     if unsafe { libc::dup2(source, destination) } < 0 {

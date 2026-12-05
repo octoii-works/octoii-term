@@ -10,6 +10,21 @@ use tokio::time;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub(crate) type ClientStream = UnixStream;
+pub(super) type ServerStream = UnixStream;
+
+pub(crate) async fn connect_socket(path: &Path) -> io::Result<ClientStream> {
+    UnixStream::connect(path).await
+}
+
+pub(super) struct Listener(UnixListener);
+
+impl Listener {
+    pub(super) async fn accept(&mut self) -> io::Result<ServerStream> {
+        self.0.accept().await.map(|(stream, _)| stream)
+    }
+}
+
 pub(super) struct SocketGuard {
     path: PathBuf,
     metadata: Metadata,
@@ -22,7 +37,7 @@ impl Drop for SocketGuard {
     }
 }
 
-pub(super) async fn bind_socket(path: PathBuf) -> io::Result<(UnixListener, SocketGuard)> {
+pub(super) async fn bind_socket(path: PathBuf) -> io::Result<(Listener, SocketGuard)> {
     let in_use = || io::Error::new(io::ErrorKind::AddrInUse, "holder socket is already in use");
     let lock = try_socket_lock(&path)?.ok_or_else(in_use)?;
     if !remove_dead_socket(&path).await? {
@@ -35,7 +50,7 @@ pub(super) async fn bind_socket(path: PathBuf) -> io::Result<(UnixListener, Sock
         _lock: lock,
     };
     fs::set_permissions(&guard.path, Permissions::from_mode(0o600))?;
-    Ok((listener, guard))
+    Ok((Listener(listener), guard))
 }
 
 /// Only removes a socket after locking its inode namespace and proving that it is dead.

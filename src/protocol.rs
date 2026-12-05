@@ -75,11 +75,11 @@ impl Default for PtySize {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TermSpawnSpec {
-    #[serde(with = "unix_path")]
+    #[serde(with = "platform_path")]
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub env: BTreeMap<OsString, OsString>,
-    #[serde(with = "unix_path::optional")]
+    #[serde(with = "platform_path::optional")]
     pub cwd: Option<PathBuf>,
     pub size: PtySize,
     pub interactive_shell: bool,
@@ -98,7 +98,12 @@ impl TermSpawnSpec {
     }
 }
 
-mod unix_path {
+#[cfg(windows)]
+#[path = "protocol/windows_path.rs"]
+mod platform_path;
+
+#[cfg(unix)]
+mod platform_path {
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
@@ -316,6 +321,8 @@ pub struct ReplayGap {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DescendantStatus {
     Unconfirmed,
+    /// Windows reported no active members of the terminal's owned Job.
+    JobEmpty,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -419,7 +426,7 @@ pub async fn write_frame<T: Serialize>(
     writer.write_all(&bytes).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::ffi::OsStringExt;
 

@@ -1,21 +1,28 @@
 //! The holder's process and local socket boundary.
 
+#[cfg(windows)]
+#[path = "holder/pty_windows.rs"]
+mod pty_windows;
+#[cfg_attr(windows, path = "holder/socket_windows.rs")]
 mod socket;
 mod terminal;
 mod transport;
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::io::unix::AsyncFd;
-use tokio::net::UnixStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use tokio::time::{self, Instant, MissedTickBehavior};
+#[cfg(unix)]
+use tokio::time::MissedTickBehavior;
+use tokio::time::{self, Instant};
 
 use crate::process::{self, PtyProcess};
 use crate::protocol::{
@@ -24,9 +31,11 @@ use crate::protocol::{
     write_frame,
 };
 
-use socket::bind_socket;
-pub(crate) use socket::clean_stale_socket;
-use terminal::{IoProgress, Terminal, WriteRequest, reply_write};
+pub(crate) use socket::{ClientStream, clean_stale_socket, connect_socket};
+use socket::{ServerStream, bind_socket};
+#[cfg(unix)]
+use terminal::IoProgress;
+use terminal::{Terminal, WriteRequest, reply_write};
 use transport::{Charge, CloseMode, Outbox, Request};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -45,7 +54,7 @@ pub(crate) async fn run(
     bootstrap: impl FnOnce(&HolderAuthToken) -> io::Result<()>,
     spawn: Arc<SpawnPty>,
 ) -> io::Result<()> {
-    let (listener, _socket_guard) = bind_socket(socket).await?;
+    let (mut listener, _socket_guard) = bind_socket(socket).await?;
     let token = HolderAuthToken::generate()?;
     bootstrap(&token)?;
 
@@ -60,7 +69,7 @@ pub(crate) async fn run(
             _ = &mut shutdown => break,
             _ = connections.join_next(), if !connections.is_empty() => {},
             stream = listener.accept() => {
-                let (stream, _) = stream?;
+                let stream = stream?;
                 if let Ok(permit) = authenticating.clone().try_acquire_owned() {
                     connections.spawn(serve_connection(core.clone(), stream, permit));
                 }
@@ -75,6 +84,7 @@ pub(crate) async fn run(
     Ok(())
 }
 
+#[cfg(unix)]
 fn register_master(master: File) -> io::Result<AsyncFd<File>> {
     // AsyncFd owns the File, and its descriptor is stable until AsyncFd drops it.
     unsafe { AsyncFd::register(master) }.map_err(io::Error::from)
@@ -367,6 +377,7 @@ impl Core {
                 owner_epoch,
                 size,
             } => {
+                #[cfg(unix)]
                 with_terminal(&mut state, term, request, |terminal, request| {
                     let previous = terminal.info.layout_epoch;
                     let reply = terminal.resize(owner_epoch, size);
@@ -374,6 +385,10 @@ impl Core {
                         terminal.publish(Some(&request.outbox));
                     }
                     request.reply(reply);
+                });
+                #[cfg(windows)]
+                with_terminal(&mut state, term, request, |terminal, request| {
+                    pty_windows::resize(self.clone(), term, terminal, request, owner_epoch, size);
                 });
             }
             Command::Write {
@@ -452,20 +467,21 @@ impl Core {
         });
     }
 
-    fn finish_spawn(
-        self: &Arc<Self>,
-        request: Request,
-        result: Result<(Terminal, AsyncFd<File>), Reject>,
-    ) {
+    fn finish_spawn(self: &Arc<Self>, request: Request, result: Result<CreatedTerminal, Reject>) {
         let mut state = self.state.lock().unwrap();
         state.pending_spawns -= 1;
         match result {
-            Ok((terminal, master)) => {
+            Ok(terminal) => {
+                #[cfg(unix)]
+                let (terminal, master) = terminal;
                 let info = terminal.info.clone();
                 let screen_eligible = terminal.screen_eligible;
                 state.live_pty_count += 1;
                 state.terminals.insert(info.id, terminal);
+                #[cfg(unix)]
                 tokio::spawn(service_terminal(self.clone(), info.id, master));
+                #[cfg(windows)]
+                tokio::spawn(pty_windows::service_terminal(self.clone(), info.id));
                 if let Some(controller) = &state.controller
                     && controller.epoch != request.epoch
                     && !controller.outbox.push(
@@ -522,19 +538,37 @@ fn with_terminal(
     }
 }
 
+#[cfg(unix)]
+type CreatedTerminal = (Terminal, AsyncFd<File>);
+#[cfg(windows)]
+type CreatedTerminal = Terminal;
+
 async fn create_terminal(
     id: TermId,
     spec: TermSpawnSpec,
     spawn: Arc<SpawnPty>,
     observe_screen: bool,
-) -> Result<(Terminal, AsyncFd<File>), Reject> {
+) -> Result<CreatedTerminal, Reject> {
     let (spec, process) = tokio::task::spawn_blocking(move || {
         let process = spawn(&spec);
         (spec, process)
     })
     .await
     .map_err(|error| Reject::Process(error.to_string()))?;
-    let mut process = process.map_err(|error| Reject::Process(error.to_string()))?;
+    let process = process.map_err(|error| Reject::Process(error.to_string()))?;
+    #[cfg(windows)]
+    return Ok(Terminal::new(id, &spec, process, observe_screen));
+    #[cfg(unix)]
+    finish_unix_terminal(id, &spec, process, observe_screen).await
+}
+
+#[cfg(unix)]
+async fn finish_unix_terminal(
+    id: TermId,
+    spec: &TermSpawnSpec,
+    mut process: PtyProcess,
+    observe_screen: bool,
+) -> Result<CreatedTerminal, Reject> {
     let master = match process.master().try_clone().and_then(register_master) {
         Ok(master) => master,
         Err(error) => {
@@ -546,10 +580,10 @@ async fn create_terminal(
             return Err(Reject::Process(error.to_string()));
         }
     };
-    Ok((Terminal::new(id, &spec, process, observe_screen), master))
+    Ok((Terminal::new(id, spec, process, observe_screen), master))
 }
 
-async fn serve_connection(core: Arc<Core>, mut stream: UnixStream, permit: OwnedSemaphorePermit) {
+async fn serve_connection(core: Arc<Core>, mut stream: ServerStream, permit: OwnedSemaphorePermit) {
     let auth = time::timeout(AUTH_TIMEOUT, read_frame::<ClientFrame>(&mut stream)).await;
     let controller = match auth {
         Ok(Ok(ClientFrame::Authenticate {
@@ -571,7 +605,10 @@ async fn serve_connection(core: Arc<Core>, mut stream: UnixStream, permit: Owned
         }
     };
 
+    #[cfg(unix)]
     let (mut reader, mut writer) = stream.split();
+    #[cfg(windows)]
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let send = controller.outbox.write_to(&mut writer);
     let receive = async {
         while let Ok(ClientFrame::Request {
@@ -598,6 +635,7 @@ async fn serve_connection(core: Arc<Core>, mut stream: UnixStream, permit: Owned
     core.disconnect(controller.epoch);
 }
 
+#[cfg(unix)]
 async fn service_terminal(core: Arc<Core>, term: TermId, master: AsyncFd<File>) {
     let mut tick = time::interval(REAP_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -654,6 +692,7 @@ async fn service_terminal(core: Arc<Core>, term: TermId, master: AsyncFd<File>) 
     }
 }
 
+#[cfg(unix)]
 fn mark_unknown(core: &Core, term: TermId, error: io::Error) {
     core.step(term, |terminal, controller| {
         terminal.mark_unknown(

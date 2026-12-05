@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::holder::{ClientStream, connect_socket};
 use crate::manager::{Engine, TermError};
 use crate::protocol::{
     ClientFrame, Command, HOLDER_PROTOCOL_VERSION, HolderAuthToken, HolderFrame, PROTOCOL, Reply,
@@ -19,7 +19,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) struct Authenticated {
     socket: PathBuf,
-    wire: UnixStream,
+    wire: ClientStream,
     pub(crate) epoch: u64,
     pub(crate) generation: u64,
     pub(crate) terms: Vec<TermInfo>,
@@ -66,7 +66,10 @@ impl Authenticated {
     pub(crate) fn start(self, engine: &Arc<Engine>) {
         let (tx, rx) = mpsc::channel(REQUEST_LIMIT);
         let (closed, close_reader) = watch::channel(false);
+        #[cfg(unix)]
         let (reader, writer) = self.wire.into_split();
+        #[cfg(windows)]
+        let (reader, writer) = tokio::io::split(self.wire);
         let shared = Arc::new(Transport {
             engine: Arc::downgrade(engine),
             socket: self.socket,
@@ -113,9 +116,9 @@ pub(crate) async fn drain_by_token(
 async fn bootstrap(
     path: &Path,
     request: ClientFrame,
-) -> Result<(UnixStream, HolderFrame), TermError> {
+) -> Result<(ClientStream, HolderFrame), TermError> {
     let open = async {
-        let mut wire = UnixStream::connect(path).await?;
+        let mut wire = connect_socket(path).await?;
         write_frame(&mut wire, &request).await?;
         let reply = read_frame(&mut wire).await.map_err(map_handshake_error)?;
         Ok((wire, reply))
@@ -196,7 +199,7 @@ impl Transport {
         if let Some(pending) = pending {
             self.closed.send_replace(true);
             // A second connection is only a liveness probe. It cannot claim control without auth.
-            let state = match UnixStream::connect(&self.socket).await {
+            let state = match connect_socket(&self.socket).await {
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -216,7 +219,7 @@ impl Transport {
 }
 
 async fn read_replies(
-    mut reader: tokio::net::unix::OwnedReadHalf,
+    mut reader: impl tokio::io::AsyncRead + Unpin,
     shared: Arc<Transport>,
     mut closed: watch::Receiver<bool>,
 ) {
@@ -264,7 +267,7 @@ async fn read_replies(
 }
 
 async fn write_requests(
-    mut writer: tokio::net::unix::OwnedWriteHalf,
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
     mut rx: mpsc::Receiver<ClientFrame>,
     shared: Arc<Transport>,
     mut closed: watch::Receiver<bool>,

@@ -100,7 +100,10 @@ struct PendingKill {
 #[derive(Clone, Copy)]
 enum Output {
     Open,
+    #[cfg(unix)]
     Finishing(usize),
+    #[cfg(windows)]
+    ClosingConpty(Instant),
     Closed,
 }
 
@@ -122,6 +125,8 @@ pub(super) struct Terminal {
     exit: Option<ProcessExit>,
     kill: Option<PendingKill>,
     force_stopped: bool,
+    #[cfg(windows)]
+    resizing: bool,
 }
 
 impl Terminal {
@@ -131,6 +136,7 @@ impl Terminal {
         process: PtyProcess,
         observe_screen: bool,
     ) -> Self {
+        let (echo_enabled, foreground_pgid) = observed_modes(&process);
         let info = TermInfo {
             id,
             identity: process.identity(),
@@ -139,8 +145,8 @@ impl Terminal {
             owner_epoch: 0,
             layout_epoch: 0,
             raw_offset: 0,
-            echo_enabled: process.echo_enabled().unwrap_or(false),
-            foreground_pgid: process.foreground_pgid().ok().filter(|group| *group > 0),
+            echo_enabled,
+            foreground_pgid,
             interactive_shell: spec.interactive_shell,
         };
         Self {
@@ -155,6 +161,8 @@ impl Terminal {
             exit: None,
             kill: None,
             force_stopped: false,
+            #[cfg(windows)]
+            resizing: false,
         }
     }
 
@@ -207,6 +215,7 @@ impl Terminal {
             return None;
         }
         match self.info.state {
+            #[cfg(unix)]
             TermState::Running if self.process.as_ref()?.pending_output_len().ok()? == 0 => {}
             TermState::Exited(exit) if !exit.output_discarded => {}
             _ => return None,
@@ -224,6 +233,7 @@ impl Terminal {
         Ok(Reply::Ack)
     }
 
+    #[cfg(unix)]
     pub(super) fn resize(&mut self, owner_epoch: u64, size: PtySize) -> Result<Reply, Reject> {
         if self.info.owner_epoch != owner_epoch {
             return Err(Reject::StaleOwner);
@@ -241,6 +251,51 @@ impl Terminal {
             self.info.size = size;
             self.info.layout_epoch = next_layout;
         }
+        Ok(Reply::Ack)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn begin_resize(
+        &mut self,
+        owner_epoch: u64,
+        size: PtySize,
+    ) -> Result<Option<impl FnOnce() -> Result<(), Reject> + Send + 'static + use<>>, Reject> {
+        if self.info.owner_epoch != owner_epoch {
+            return Err(Reject::StaleOwner);
+        }
+        if !size.is_valid() {
+            return Err(Reject::Invalid("invalid terminal dimensions".into()));
+        }
+        if self.resizing {
+            return Err(Reject::Backpressure);
+        }
+        let process = self.running_process()?;
+        if size == self.info.size {
+            return Ok(None);
+        }
+        if self.info.layout_epoch == u64::MAX {
+            return Err(Reject::Invalid(
+                "terminal layout generation exhausted".into(),
+            ));
+        }
+        let job = process.resize_job(size).map_err(process_error)?;
+        self.resizing = true;
+        Ok(Some(move || job().map_err(process_error)))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn finish_resize(
+        &mut self,
+        size: PtySize,
+        result: Result<(), Reject>,
+        outbox: Option<&Outbox>,
+    ) -> Result<Reply, Reject> {
+        self.resizing = false;
+        result?;
+        self.running_process()?;
+        self.info.size = size;
+        self.info.layout_epoch += 1;
+        self.publish(outbox);
         Ok(Reply::Ack)
     }
 
@@ -457,7 +512,10 @@ impl Terminal {
     fn read_limit(&self, outbox: Option<&Outbox>) -> usize {
         let limit = match self.output {
             Output::Open => IO_CHUNK,
+            #[cfg(unix)]
             Output::Finishing(remaining) => IO_CHUNK.min(remaining),
+            #[cfg(windows)]
+            Output::ClosingConpty(_) => IO_CHUNK,
             Output::Closed => 0,
         };
         match outbox.filter(|_| self.subscribed) {
@@ -483,6 +541,7 @@ impl Terminal {
             }
             Ok(len) => len,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                #[cfg(unix)]
                 if matches!(self.output, Output::Finishing(_)) {
                     self.finish_output(outbox);
                 }
@@ -522,6 +581,7 @@ impl Terminal {
                 outbox.close(CloseMode::DiscardData);
             }
         }
+        #[cfg(unix)]
         if let Output::Finishing(remaining) = &mut self.output {
             *remaining -= len;
             if *remaining == 0 {
@@ -533,8 +593,16 @@ impl Terminal {
 
     pub(super) fn refresh(&mut self, outbox: Option<&Outbox>) {
         if self.exit.is_some() {
+            #[cfg(unix)]
             if matches!(self.output, Output::Finishing(_)) {
                 self.read_step(outbox);
+            }
+            #[cfg(windows)]
+            if let Output::ClosingConpty(deadline) = self.output
+                && Instant::now() >= deadline
+            {
+                self.exit.as_mut().expect("terminal exit").output_discarded = true;
+                self.finish_output(outbox);
             }
             return;
         }
@@ -585,9 +653,8 @@ impl Terminal {
         let Some(process) = &self.process else {
             return false;
         };
-        let echo_enabled = process.echo_enabled().unwrap_or(false);
+        let (echo_enabled, foreground_pgid) = observed_modes(process);
         self.screen_eligible &= echo_enabled;
-        let foreground_pgid = process.foreground_pgid().ok().filter(|group| *group > 0);
         if !echo_enabled && self.info.echo_enabled {
             self.cancel_writes(CancelReason::SecretInput);
         }
@@ -601,23 +668,40 @@ impl Terminal {
     fn begin_exit(&mut self, exit: ProcessExit, outbox: Option<&Outbox>) {
         self.exit = Some(exit);
         self.cancel_writes(CancelReason::ProcessExited);
+        #[cfg(unix)]
         if let Some(kill) = self.kill.take() {
             kill.request.reply(Ok(Reply::Killed(TerminationReceipt {
                 exit,
                 descendants: DescendantStatus::Unconfirmed,
             })));
         }
+        #[cfg(windows)]
+        if let Some(process) = self.process.as_mut() {
+            // Close on a separate worker and keep driving the output end. The
+            // leader can exit before its Job descendants or ConPTY's final VT output.
+            if !matches!(process.active_processes(), Ok(0)) {
+                let _ = process.terminate_tree(1);
+            }
+            process.close_console();
+        }
         if matches!(self.output, Output::Closed) {
             self.finish_output(outbox);
             return;
         }
-        // Drain bytes already available at reap. Detached descendants cannot keep the holder alive.
-        let pending = self
-            .process
-            .as_ref()
-            .and_then(|process| process.pending_output_len().ok());
-        self.output = Output::Finishing(pending.unwrap_or(0).saturating_add(IO_CHUNK));
-        self.read_step(outbox);
+        #[cfg(unix)]
+        {
+            // Drain bytes already available at reap. Detached descendants cannot keep the holder alive.
+            let pending = self
+                .process
+                .as_ref()
+                .and_then(|process| process.pending_output_len().ok());
+            self.output = Output::Finishing(pending.unwrap_or(0).saturating_add(IO_CHUNK));
+            self.read_step(outbox);
+        }
+        #[cfg(windows)]
+        {
+            self.output = Output::ClosingConpty(Instant::now() + Duration::from_secs(2));
+        }
     }
 
     fn finish_output(&mut self, outbox: Option<&Outbox>) {
@@ -625,7 +709,23 @@ impl Terminal {
         if let Some(exit) = self.exit {
             self.sample_screen_echo(outbox);
             self.screen_eligible &= !exit.output_discarded;
-            self.process = None;
+            #[cfg(unix)]
+            {
+                self.process = None;
+            }
+            #[cfg(windows)]
+            if let Some(process) = self.process.take() {
+                if let Some(kill) = self.kill.take() {
+                    let descendants = if matches!(process.active_processes(), Ok(0)) {
+                        DescendantStatus::JobEmpty
+                    } else {
+                        DescendantStatus::Unconfirmed
+                    };
+                    kill.request
+                        .reply(Ok(Reply::Killed(TerminationReceipt { exit, descendants })));
+                }
+                tokio::task::spawn_blocking(move || drop(process));
+            }
             self.info.state = TermState::Exited(exit);
             self.publish(outbox);
         }
@@ -636,7 +736,7 @@ impl Terminal {
     fn sample_screen_echo(&mut self, outbox: Option<&Outbox>) {
         if self.screen_eligible
             && let Some(process) = &self.process
-            && !process.echo_enabled().unwrap_or(false)
+            && !observed_modes(process).0
         {
             self.screen_eligible = false;
             self.publish(outbox);
@@ -656,6 +756,22 @@ impl Terminal {
             outbox.close(CloseMode::DiscardData);
         }
     }
+}
+
+#[cfg(unix)]
+fn observed_modes(process: &PtyProcess) -> (bool, Option<i32>) {
+    (
+        process.echo_enabled().unwrap_or(false),
+        process.foreground_pgid().ok().filter(|group| *group > 0),
+    )
+}
+
+#[cfg(windows)]
+fn observed_modes(_: &PtyProcess) -> (bool, Option<i32>) {
+    // ConPTY exposes neither the hosted application's current ECHO state
+    // nor a POSIX foreground group. Unknown ECHO fails closed for injection
+    // and settled observation, while authoritative controller keys still work.
+    (false, None)
 }
 
 pub(super) fn reply_write(request: &Request, write_id: u64, outcome: SendOutcome) {

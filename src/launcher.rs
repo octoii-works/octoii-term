@@ -1,12 +1,8 @@
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fs, io};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -15,6 +11,12 @@ use crate::holder::clean_stale_socket;
 use crate::holder_main::DEFAULT_IDLE_GRACE;
 use crate::protocol::AUTH_TOKEN_LEN;
 use crate::{HolderAuthToken, TermCheckpoint, TermError, TermManager, TermOptions};
+
+#[cfg_attr(unix, path = "launcher/unix.rs")]
+#[cfg_attr(windows, path = "launcher/windows.rs")]
+mod platform;
+
+use platform::{acquire_lock, clear_drain, write_generation};
 
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const BOOTSTRAP_ACK: u8 = 0xa5;
@@ -60,7 +62,7 @@ pub struct HolderLauncher {
 }
 
 impl HolderLauncher {
-    /// The directory must be private to the current UID. It stores coordination metadata only.
+    /// Use a directory private to the current user. It stores coordination metadata only.
     pub fn new(
         directory: impl Into<PathBuf>,
         executable: impl Into<PathBuf>,
@@ -86,6 +88,8 @@ impl HolderLauncher {
         self
     }
 
+    /// Return the endpoint locator for this generation. On Windows, the
+    /// transport maps the locator to a named pipe in the kernel namespace.
     pub fn socket(&self, generation: u64) -> PathBuf {
         self.directory.join(format!("holder.{generation}.sock"))
     }
@@ -234,8 +238,7 @@ impl HolderLauncher {
     }
 
     fn clear_drain(&self) -> Result<(), LaunchError> {
-        fs::remove_file(self.directory.join("draining"))?;
-        File::open(&self.directory)?.sync_all()?;
+        clear_drain(&self.directory)?;
         Ok(())
     }
 
@@ -285,23 +288,16 @@ impl HolderLauncher {
         let socket = self.socket(generation);
         let idle_grace_ms = u64::try_from(self.idle_grace.as_millis())
             .map_err(|_| LaunchError::InvalidIdleGrace)?;
-        let mut child = tokio::process::Command::new(&self.executable)
-            .args(&self.arguments)
-            .arg("--socket")
-            .arg(&socket)
-            .arg("--generation")
-            .arg(generation.to_string())
-            .arg("--idle-grace-ms")
-            .arg(idle_grace_ms.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut input = child.stdin.take().expect("holder bootstrap input is piped");
-        let mut output = child
-            .stdout
-            .take()
-            .expect("holder bootstrap output is piped");
+        let mut arguments = self.arguments.clone();
+        arguments.extend([
+            "--socket".into(),
+            socket.as_os_str().to_owned(),
+            "--generation".into(),
+            generation.to_string().into(),
+            "--idle-grace-ms".into(),
+            idle_grace_ms.to_string().into(),
+        ]);
+        let (mut child, mut input, mut output) = platform::launch(&self.executable, arguments)?;
         let bootstrap = async {
             let mut bytes = [0; AUTH_TOKEN_LEN];
             output.read_exact(&mut bytes).await?;
@@ -333,14 +329,11 @@ impl HolderLauncher {
                 return Err(LaunchError::BootstrapTimeout);
             }
         };
-        // Reap a cleanly drained holder even if this engine remains alive for another generation.
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
+        platform::release_child(child);
         Ok(holder)
     }
 
-    async fn elect(&self) -> Result<File, LaunchError> {
+    async fn elect(&self) -> Result<platform::Lock, LaunchError> {
         let directory = self.directory.clone();
         Ok(
             tokio::task::spawn_blocking(move || acquire_lock(&directory))
@@ -356,43 +349,6 @@ fn unavailable(error: &LaunchError) -> bool {
         || matches!(error, LaunchError::Credential(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
-fn acquire_lock(directory: &Path) -> io::Result<File> {
-    let mut dir = fs::DirBuilder::new();
-    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
-    match dir.create(directory) {
-        Ok(()) => (),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-        Err(error) => return Err(error),
-    }
-    let metadata = fs::symlink_metadata(directory)?;
-    // SAFETY: geteuid has no memory or process-state preconditions.
-    let uid = unsafe { libc::geteuid() };
-    if !metadata.is_dir() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "holder launch directory is not private to the current UID",
-        ));
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(directory.join("takeover.lock"))?;
-    loop {
-        // SAFETY: the File reserves this live FD for the duration of flock.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
-
 fn read_generation(path: &Path) -> Result<Option<u64>, LaunchError> {
     match fs::read_to_string(path) {
         Ok(data) => data
@@ -405,19 +361,4 @@ fn read_generation(path: &Path) -> Result<Option<u64>, LaunchError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
-}
-
-fn write_generation(directory: &Path, name: &str, generation: u64) -> io::Result<()> {
-    let temp = directory.join(format!(".{name}.new"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temp)?;
-    writeln!(file, "{generation}")?;
-    file.sync_all()?;
-    fs::rename(temp, directory.join(name))?;
-    File::open(directory)?.sync_all()
 }

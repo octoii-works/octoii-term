@@ -460,12 +460,14 @@ dependencies = [
  "memchr",
  "postcard",
  "serde",
+ "sha2",
  "subtle",
  "tempfile",
  "thiserror",
  "tokio",
  "unicode-segmentation",
  "unicode-width",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
