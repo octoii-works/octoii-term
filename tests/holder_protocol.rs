@@ -815,7 +815,6 @@ async fn overflowing_the_observation_queue_preserves_the_first_sixteen() {
     holder.drain(peer).await;
 }
 
-#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn viewer_rejoins_at_the_ground_between_synchronized_pty_frames() {
     let holder = Holder::launch().await;
@@ -869,6 +868,7 @@ async fn viewer_rejoins_at_the_ground_between_synchronized_pty_frames() {
     holder.drain(peer).await;
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn hard_kill_reaps_xnu_pty_with_backpressured_output() {
     let holder = Holder::launch().await;
