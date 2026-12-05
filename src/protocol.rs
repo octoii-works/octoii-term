@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const PROTOCOL: &str = "octoii-term/holder/v1";
 /// The bootstrap Authenticate/Incompatible/DrainWithToken/DrainAccepted envelope stays stable
 /// between control protocol revisions. New revisions preserve its discriminants and field order.
-pub const HOLDER_PROTOCOL_VERSION: u16 = 1;
+pub const HOLDER_PROTOCOL_VERSION: u16 = 2;
 pub const AUTH_TOKEN_LEN: usize = 32;
 pub const RAW_TAIL_BYTES: usize = 1024 * 1024;
 pub const OUTPUT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
@@ -210,9 +210,11 @@ pub enum HolderFrame {
         term: TermId,
         offset: u64,
         bytes: Vec<u8>,
+        screen_eligible: bool,
     },
     State {
         info: TermInfo,
+        screen_eligible: bool,
     },
     Incompatible {
         holder_protocol_version: u16,
@@ -259,6 +261,10 @@ pub enum Command {
     },
     EnterDrain,
     Health,
+    SpawnObserved(TermSpawnSpec),
+    CheckScreen {
+        term: TermId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -344,6 +350,7 @@ pub enum Reply {
         offset: u64,
         bytes: Vec<u8>,
         gap: Option<ReplayGap>,
+        screen_eligible: bool,
     },
     Write {
         write_id: u64,
@@ -351,6 +358,8 @@ pub enum Reply {
     },
     Killed(TerminationReceipt),
     Stats(HolderStats),
+    /// The authenticated holder's raw and layout positions, if the screen is eligible.
+    ScreenPosition(Option<(u64, u64)>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]

@@ -113,6 +113,7 @@ pub(super) enum IoProgress {
 pub(super) struct Terminal {
     process: Option<PtyProcess>,
     pub(super) info: TermInfo,
+    pub(super) screen_eligible: bool,
     tail: RawTail,
     output: Output,
     subscribed: bool,
@@ -124,7 +125,12 @@ pub(super) struct Terminal {
 }
 
 impl Terminal {
-    pub(super) fn new(id: TermId, spec: &TermSpawnSpec, process: PtyProcess) -> Self {
+    pub(super) fn new(
+        id: TermId,
+        spec: &TermSpawnSpec,
+        process: PtyProcess,
+        observe_screen: bool,
+    ) -> Self {
         let info = TermInfo {
             id,
             identity: process.identity(),
@@ -139,6 +145,7 @@ impl Terminal {
         };
         Self {
             process: Some(process),
+            screen_eligible: observe_screen && info.echo_enabled,
             info,
             tail: RawTail::default(),
             output: Output::Open,
@@ -170,6 +177,7 @@ impl Terminal {
     }
 
     pub(super) fn replay(&mut self, request: &Request, requested: u64) {
+        self.sample_screen_echo(None);
         let (offset, bytes, gap) = match self.tail.replay(requested) {
             Ok(replay) => replay,
             Err(error) => return request.reply(Err(error)),
@@ -184,12 +192,26 @@ impl Terminal {
             offset,
             bytes,
             gap,
+            screen_eligible: self.screen_eligible,
         };
         if request.push_reply(Ok(reply), charge) {
             self.subscribed = true;
         } else {
             request.reply(Err(Reject::Backpressure));
         }
+    }
+
+    pub(super) fn screen_position(&mut self, outbox: Option<&Outbox>) -> Option<(u64, u64)> {
+        self.sample_screen_echo(outbox);
+        if !self.subscribed || !self.screen_eligible {
+            return None;
+        }
+        match self.info.state {
+            TermState::Running if self.process.as_ref()?.pending_output_len().ok()? == 0 => {}
+            TermState::Exited(exit) if !exit.output_discarded => {}
+            _ => return None,
+        }
+        Some((self.info.raw_offset, self.info.layout_epoch))
     }
 
     pub(super) fn set_owner(&mut self, epoch: u64) -> Result<Reply, Reject> {
@@ -387,6 +409,10 @@ impl Terminal {
                 .finish(SendOutcome::Cancelled(reason));
             return IoProgress::Ready;
         }
+        if self.screen_eligible && !matches!(pending.write.kind, WriteKind::Query) {
+            self.screen_eligible = false;
+            self.publish(outbox);
+        }
 
         let process = self.process.as_ref().unwrap();
         let bytes = &pending.write.segments[pending.segment].bytes[pending.consumed..];
@@ -445,6 +471,7 @@ impl Terminal {
         if limit == 0 {
             return IoProgress::Ready;
         }
+        self.sample_screen_echo(outbox);
         let Some(process) = self.process.as_ref() else {
             return IoProgress::Ready;
         };
@@ -467,6 +494,7 @@ impl Terminal {
                 return IoProgress::Ready;
             }
         };
+        self.sample_screen_echo(outbox);
         let bytes = &buffer[..len];
         let offset = match self.tail.append(bytes) {
             Ok(offset) => offset,
@@ -481,6 +509,7 @@ impl Terminal {
                 term: self.info.id,
                 offset,
                 bytes: bytes.to_vec(),
+                screen_eligible: self.screen_eligible,
             };
             if !outbox.push(
                 frame,
@@ -525,6 +554,7 @@ impl Terminal {
     }
 
     pub(super) fn mark_unknown(&mut self, message: String, outbox: Option<&Outbox>) {
+        self.screen_eligible = false;
         self.cancel_writes(CancelReason::ProcessExited);
         if let Some(kill) = self.kill.take() {
             kill.request.reply(Err(Reject::Process(message)));
@@ -556,6 +586,7 @@ impl Terminal {
             return false;
         };
         let echo_enabled = process.echo_enabled().unwrap_or(false);
+        self.screen_eligible &= echo_enabled;
         let foreground_pgid = process.foreground_pgid().ok().filter(|group| *group > 0);
         if !echo_enabled && self.info.echo_enabled {
             self.cancel_writes(CancelReason::SecretInput);
@@ -592,8 +623,22 @@ impl Terminal {
     fn finish_output(&mut self, outbox: Option<&Outbox>) {
         self.output = Output::Closed;
         if let Some(exit) = self.exit {
+            self.sample_screen_echo(outbox);
+            self.screen_eligible &= !exit.output_discarded;
             self.process = None;
             self.info.state = TermState::Exited(exit);
+            self.publish(outbox);
+        }
+    }
+
+    // ECHO is sampled at output and capture boundaries, as well as by poll_modes.
+    // Unix termios has no portable notification for transitions between those samples.
+    fn sample_screen_echo(&mut self, outbox: Option<&Outbox>) {
+        if self.screen_eligible
+            && let Some(process) = &self.process
+            && !process.echo_enabled().unwrap_or(false)
+        {
+            self.screen_eligible = false;
             self.publish(outbox);
         }
     }
@@ -603,6 +648,7 @@ impl Terminal {
             && !outbox.push(
                 HolderFrame::State {
                     info: self.info.clone(),
+                    screen_eligible: self.screen_eligible,
                 },
                 Charge::Control,
             )

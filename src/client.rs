@@ -247,9 +247,13 @@ async fn read_replies(
                 term,
                 offset,
                 bytes,
-            }) => engine.apply_output(term, offset, &bytes),
-            Ok(HolderFrame::State { info }) => {
-                if engine.apply_info(info).is_err() {
+                screen_eligible,
+            }) => engine.apply_output(term, offset, &bytes, screen_eligible),
+            Ok(HolderFrame::State {
+                info,
+                screen_eligible,
+            }) => {
+                if engine.apply_info(info, screen_eligible).is_err() {
                     break;
                 }
             }

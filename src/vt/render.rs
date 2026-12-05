@@ -61,8 +61,13 @@ impl Renderer {
         framer: &mut Framer,
         bytes: &[u8],
         output: Option<&mut VtUpdate>,
+        observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
     ) {
-        dispatch_renderer!(self, advance(framer, bytes, output))
+        dispatch_renderer!(self, advance(framer, bytes, output, observe))
+    }
+
+    pub(super) fn settled_text(&self) -> Option<String> {
+        dispatch_renderer!(self, settled_text())
     }
 
     pub(super) fn resize(&mut self, size: PtySize) {
@@ -143,6 +148,7 @@ pub(super) struct Interpreter<B> {
     stream_offset: u64,
     alternate_screen: bool,
     failed: bool,
+    conceal_seen: bool,
     rendered: Option<RenderState>,
     view: [GridView; 2],
 }
@@ -173,14 +179,41 @@ impl<B: VtBackend> Interpreter<B> {
             stream_offset: 0,
             alternate_screen: false,
             failed: false,
+            conceal_seen: false,
             rendered: None,
             view: [GridView::default(); 2],
         }
     }
 
-    fn advance(&mut self, framer: &mut Framer, bytes: &[u8], mut output: Option<&mut VtUpdate>) {
-        framer.advance(bytes, |token| self.consume(token, output.as_deref_mut()));
+    fn advance(
+        &mut self,
+        framer: &mut Framer,
+        bytes: &[u8],
+        mut output: Option<&mut VtUpdate>,
+        mut observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
+    ) {
+        framer.advance(bytes, |token| {
+            if let Some(callback) = observe.as_mut()
+                && let Token::Osc(body) = token
+                && let Some(state) = settled_status(body)
+            {
+                self.flush(output.as_deref_mut());
+                if let Some(text) = self.settled_text()
+                    && !callback(state, text)
+                {
+                    observe = None;
+                }
+            }
+            self.consume(token, output.as_deref_mut());
+        });
         self.flush(output);
+    }
+
+    fn settled_text(&self) -> Option<String> {
+        if self.conceal_seen || !self.can_snapshot() {
+            return None;
+        }
+        self.backend.visible_text().ok()
     }
 
     pub(super) fn resize(&mut self, size: PtySize) {
@@ -378,6 +411,10 @@ impl<B: VtBackend> Interpreter<B> {
                 .iter()
                 .all(|byte| byte.is_ascii_digit() || matches!(byte, b';' | b':')) =>
             {
+                // The plain-text backend formatter can include concealed cells.
+                self.conceal_seen |= params.split(|byte| *byte == b';').any(|param| {
+                    decimal(param.split(|byte| *byte == b':').next().unwrap_or_default()) == Some(8)
+                });
                 self.display_csi(body, output);
             }
             _ => {}
@@ -693,6 +730,19 @@ impl<B: VtBackend> Interpreter<B> {
                 next_before: None,
                 truncated: true,
             })
+    }
+}
+
+fn settled_status(body: &[u8]) -> Option<ProgramState> {
+    let mut fields = body.splitn(3, |byte| *byte == b';');
+    if decimal(fields.next()?) != Some(7501) {
+        return None;
+    }
+    match fields.next()? {
+        b"blocked" => Some(ProgramState::Blocked),
+        b"done" => Some(ProgramState::Done),
+        b"error" => Some(ProgramState::Error),
+        _ => None,
     }
 }
 

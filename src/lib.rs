@@ -18,8 +18,8 @@ pub use protocol::{
 pub use launcher::{BOOTSTRAP_ACK, HolderCredentialStore, HolderLauncher, LaunchError};
 pub use manager::{
     AttachFrame, ControlPrincipal, DeliveryMode, EngineEvent, InjectorPrincipal, KeyInput,
-    TermCheckpoint, TermError, TermHandle, TermManager, TermOptions, TerminalAttachment, ViewerId,
-    ViewerRole,
+    ScreenBoundary, ScreenObservation, TermCheckpoint, TermError, TermHandle, TermManager,
+    TermOptions, TerminalAttachment, ViewerId, ViewerRole,
 };
 
 pub use holder_main::{HolderLaunchConfig, run_holder_main};

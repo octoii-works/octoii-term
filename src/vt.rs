@@ -352,7 +352,7 @@ impl Vt {
                 .tape
                 .get(start..event.offset)
                 .ok_or(VtRestoreError::Invalid)?;
-            vt.advance(input, false);
+            vt.advance(input, false, None);
             match event.action {
                 Action::Resize(size) if size.is_valid() => vt.renderer.resize(size),
                 Action::Resize(_) => return Err(VtRestoreError::Invalid),
@@ -363,7 +363,7 @@ impl Vt {
             }
             start = event.offset;
         }
-        vt.advance(&checkpoint.tape[start..], false);
+        vt.advance(&checkpoint.tape[start..], false, None);
         if !vt.is_continuous() {
             return Err(VtRestoreError::Invalid);
         }
@@ -451,6 +451,14 @@ impl Vt {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> VtUpdate {
+        self.feed_observing(bytes, None)
+    }
+
+    pub(crate) fn feed_observing(
+        &mut self,
+        bytes: &[u8],
+        observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
+    ) -> VtUpdate {
         if let Some(checkpoint) = self.checkpoint.as_mut() {
             if bytes.len() > CHECKPOINT_BYTES - checkpoint.tape.len() {
                 self.checkpoint = None;
@@ -458,7 +466,13 @@ impl Vt {
                 checkpoint.tape.extend_from_slice(bytes);
             }
         }
-        self.advance(bytes, true)
+        self.advance(bytes, true, observe)
+    }
+
+    pub(crate) fn settled_text(&self) -> Option<String> {
+        self.at_ground()
+            .then(|| self.renderer.settled_text())
+            .flatten()
     }
 
     pub fn snapshot(&self) -> Option<VtSnapshot> {
@@ -493,7 +507,12 @@ impl Vt {
         self.renderer.fetch_scrollback(before_line, limit)
     }
 
-    fn advance(&mut self, bytes: &[u8], publish: bool) -> VtUpdate {
+    fn advance(
+        &mut self,
+        bytes: &[u8],
+        publish: bool,
+        observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
+    ) -> VtUpdate {
         let mut update = VtUpdate {
             stream_offset: self.stream_offset(),
             ..VtUpdate::default()
@@ -503,8 +522,12 @@ impl Vt {
             .checked_add(bytes.len() as u64)
             .expect("terminal raw offset exhausted");
         if self.is_continuous() {
-            self.renderer
-                .advance(&mut self.framer, bytes, publish.then_some(&mut update));
+            self.renderer.advance(
+                &mut self.framer,
+                bytes,
+                publish.then_some(&mut update),
+                observe,
+            );
             if self.renderer.failed() {
                 self.mark_gap(IncompleteReason::ScreenGap);
                 update.filtered.clear();
@@ -531,6 +554,31 @@ impl Vt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_observer_uses_each_original_osc_boundary() {
+        let mut vt = Vt::new(PtySize::default());
+        let mut captures = Vec::new();
+        let mut observe = |state, text| {
+            captures.push((state, text));
+            true
+        };
+        vt.feed_observing(b"one\x1b]7501;bloc", Some(&mut observe));
+        vt.feed_observing(
+            b"ked\x07two\x1b]7501;blocked\x07three\x1b]7501;working\x07",
+            Some(&mut observe),
+        );
+        assert_eq!(
+            captures,
+            [
+                (ProgramState::Blocked, "one".into()),
+                (ProgramState::Blocked, "onetwo".into()),
+            ],
+        );
+        assert_eq!(vt.settled_text().as_deref(), Some("onetwothree"));
+        vt.feed(b"\x1b[8mconcealed\x1b[0m");
+        assert!(vt.settled_text().is_none());
+    }
 
     #[test]
     fn snapshot_waits_for_utf8_and_control_sequences() {

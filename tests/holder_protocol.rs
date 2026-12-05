@@ -10,7 +10,8 @@ use octoii_term::protocol::{
     Reply, WriteKind, WriteSegment, read_frame, write_frame,
 };
 use octoii_term::{
-    BOOTSTRAP_ACK, CancelReason, HolderAuthToken, SendOutcome, TermId, TermInfo, TermSpawnSpec,
+    BOOTSTRAP_ACK, CancelReason, HolderAuthToken, SendOutcome, TermId, TermInfo, TermManager,
+    TermSpawnSpec, TermState,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -192,7 +193,7 @@ impl Peer {
             .await
             .expect("holder frame deadline")
             .expect("holder connection closed");
-        if let HolderFrame::State { info } = &frame {
+        if let HolderFrame::State { info, .. } = &frame {
             self.terms.retain(|term| term.id != info.id);
             self.terms.push(info.clone());
         }
@@ -221,7 +222,7 @@ impl Peer {
 
     async fn wait_exit(&mut self, term: TermId) {
         loop {
-            if let HolderFrame::State { info } = self.frame().await
+            if let HolderFrame::State { info, .. } = self.frame().await
                 && info.id == term
                 && matches!(info.state, octoii_term::TermState::Exited(_))
             {
@@ -621,6 +622,7 @@ async fn offline_output_replays_exactly_inside_the_tail_and_reports_an_overrun()
         offset,
         bytes,
         gap,
+        ..
     } = peer.reply(3).await
     else {
         panic!("missing replay")
@@ -656,6 +658,158 @@ async fn offline_output_replays_exactly_inside_the_tail_and_reports_an_overrun()
     assert_eq!(offset, gap.resumed_at);
     assert_eq!(bytes.len(), RAW_TAIL_BYTES);
     assert!(bytes.ends_with(b"TAIL!"));
+    holder.drain(peer).await;
+}
+
+#[tokio::test]
+async fn screen_eligibility_stays_closed_through_echo_restore_replay_and_exit() {
+    let holder = Holder::launch().await;
+    let protection = holder.dir.path().join("protect");
+    let restore = holder.dir.path().join("restore");
+    let finish = holder.dir.path().join("finish");
+    let mut peer = holder.attach().await;
+    peer.send(
+        1,
+        Command::SpawnObserved(shell(
+            r#"
+            set -e
+            printf READY
+            while [ ! -e "$1" ]; do /bin/sleep 0.02; done
+            /bin/stty -echo
+            printf LOCKED
+            while [ ! -e "$2" ]; do /bin/sleep 0.02; done
+            /bin/stty echo
+            printf RESTORED
+            while [ ! -e "$3" ]; do /bin/sleep 0.02; done
+            "#,
+            &[&protection, &restore, &finish],
+        )),
+    )
+    .await;
+    let Reply::Spawned(info) = peer.reply(1).await else {
+        panic!("missing observed terminal");
+    };
+    let term = info.id;
+    peer.send(
+        2,
+        Command::ReplayFrom {
+            term,
+            raw_offset: 0,
+        },
+    )
+    .await;
+    let Reply::Replay {
+        bytes,
+        screen_eligible: true,
+        ..
+    } = peer.reply(2).await
+    else {
+        panic!("fresh terminal was ineligible");
+    };
+    assert_eq!(peer.output(b"READY", &bytes).await, b"READY");
+    peer.send(3, Command::CheckScreen { term }).await;
+    assert!(matches!(
+        peer.reply(3).await,
+        Reply::ScreenPosition(Some((5, 0)))
+    ));
+
+    std::fs::write(protection, []).unwrap();
+    loop {
+        if let HolderFrame::Output {
+            bytes,
+            screen_eligible,
+            ..
+        } = peer.frame().await
+        {
+            assert_eq!(bytes, b"LOCKED");
+            assert!(!screen_eligible);
+            break;
+        }
+    }
+    std::fs::write(restore, []).unwrap();
+    assert_eq!(peer.output(b"RESTORED", &[]).await, b"RESTORED");
+    drop(peer);
+
+    let mut peer = holder.attach().await;
+    peer.send(
+        4,
+        Command::ReplayFrom {
+            term,
+            raw_offset: 0,
+        },
+    )
+    .await;
+    let Reply::Replay {
+        bytes,
+        screen_eligible: false,
+        ..
+    } = peer.reply(4).await
+    else {
+        panic!("replay lost the sticky screen fence");
+    };
+    assert_eq!(bytes, b"READYLOCKEDRESTORED");
+    peer.send(5, Command::CheckScreen { term }).await;
+    assert!(matches!(peer.reply(5).await, Reply::ScreenPosition(None)));
+
+    std::fs::write(finish, []).unwrap();
+    loop {
+        if let HolderFrame::State {
+            info,
+            screen_eligible,
+        } = peer.frame().await
+            && matches!(info.state, TermState::Exited(_))
+        {
+            assert!(info.echo_enabled);
+            assert!(!screen_eligible);
+            break;
+        }
+    }
+    holder.drain(peer).await;
+}
+
+#[tokio::test]
+async fn overflowing_the_observation_queue_preserves_the_first_sixteen() {
+    let holder = Holder::launch().await;
+    let manager = TermManager::connect(&holder.socket, holder.token.clone())
+        .await
+        .unwrap();
+    let term = manager
+        .spawn_with_screen_observations(
+            shell(
+                r#"
+            i=0
+            while [ "$i" -lt 17 ]; do
+                printf '\033[2J\033[Hscreen-%s\033]7501;done\007' "$i"
+                i=$((i+1))
+            done
+        "#,
+                &[],
+            ),
+            Some,
+        )
+        .await
+        .unwrap();
+    let handle = manager.get(term).unwrap();
+    timeout(WAIT, async {
+        while !matches!(handle.info().state, TermState::Exited(_)) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for i in 0..16 {
+        let observation = handle.screen_observation().expect("queued candidate");
+        assert_eq!(observation.text, format!("screen-{i}"));
+        handle.acknowledge_screen_observation(&observation);
+    }
+    assert!(handle.screen_observation().is_none());
+    assert_eq!(
+        handle.observe_screen_now().await.unwrap().as_deref(),
+        Some("screen-16")
+    );
+    drop(handle);
+    drop(manager);
+    let peer = holder.attach().await;
     holder.drain(peer).await;
 }
 

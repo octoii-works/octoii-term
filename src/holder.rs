@@ -340,7 +340,14 @@ impl Core {
         }
 
         match command {
-            Command::Spawn(spec) => self.start_spawn(&mut state, request, spec),
+            Command::Spawn(spec) => self.start_spawn(&mut state, request, spec, false),
+            Command::SpawnObserved(spec) => self.start_spawn(&mut state, request, spec, true),
+            Command::CheckScreen { term } => {
+                with_terminal(&mut state, term, request, |terminal, request| {
+                    let position = terminal.screen_position(Some(&request.outbox));
+                    request.reply(Ok(Reply::ScreenPosition(position)));
+                });
+            }
             Command::ReplayFrom { term, raw_offset } => {
                 with_terminal(&mut state, term, request, |terminal, request| {
                     terminal.replay(&request, raw_offset)
@@ -415,7 +422,13 @@ impl Core {
         self.activity.notify_waiters();
     }
 
-    fn start_spawn(self: &Arc<Self>, state: &mut State, request: Request, spec: TermSpawnSpec) {
+    fn start_spawn(
+        self: &Arc<Self>,
+        state: &mut State,
+        request: Request,
+        spec: TermSpawnSpec,
+        observe_screen: bool,
+    ) {
         if state.lifecycle != Lifecycle::Serving {
             return request.reply(Err(Reject::Draining));
         }
@@ -433,7 +446,8 @@ impl Core {
 
         let core = self.clone();
         tokio::spawn(async move {
-            let result = create_terminal(TermId(next_id), spec, core.spawn.clone()).await;
+            let result =
+                create_terminal(TermId(next_id), spec, core.spawn.clone(), observe_screen).await;
             core.finish_spawn(request, result);
         });
     }
@@ -448,14 +462,19 @@ impl Core {
         match result {
             Ok((terminal, master)) => {
                 let info = terminal.info.clone();
+                let screen_eligible = terminal.screen_eligible;
                 state.live_pty_count += 1;
                 state.terminals.insert(info.id, terminal);
                 tokio::spawn(service_terminal(self.clone(), info.id, master));
                 if let Some(controller) = &state.controller
                     && controller.epoch != request.epoch
-                    && !controller
-                        .outbox
-                        .push(HolderFrame::State { info: info.clone() }, Charge::Control)
+                    && !controller.outbox.push(
+                        HolderFrame::State {
+                            info: info.clone(),
+                            screen_eligible,
+                        },
+                        Charge::Control,
+                    )
                 {
                     controller.outbox.close(CloseMode::DiscardData);
                 }
@@ -507,6 +526,7 @@ async fn create_terminal(
     id: TermId,
     spec: TermSpawnSpec,
     spawn: Arc<SpawnPty>,
+    observe_screen: bool,
 ) -> Result<(Terminal, AsyncFd<File>), Reject> {
     let (spec, process) = tokio::task::spawn_blocking(move || {
         let process = spawn(&spec);
@@ -526,7 +546,7 @@ async fn create_terminal(
             return Err(Reject::Process(error.to_string()));
         }
     };
-    Ok((Terminal::new(id, &spec, process), master))
+    Ok((Terminal::new(id, &spec, process, observe_screen), master))
 }
 
 async fn serve_connection(core: Arc<Core>, mut stream: UnixStream, permit: OwnedSemaphorePermit) {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -15,8 +15,8 @@ use crate::protocol::{
     TerminationReceipt, WriteKind, WriteSegment,
 };
 use crate::vt::{
-    IncompleteReason, KeyAction, KeyCode, KeyEvent, ScreenSnapshot, ScrollbackPage, TermEvent,
-    TermMeta, Vt, VtBackendError, VtBackendKind, VtCheckpoint, VtInput, VtSnapshot,
+    IncompleteReason, KeyAction, KeyCode, KeyEvent, ProgramState, ScreenSnapshot, ScrollbackPage,
+    TermEvent, TermMeta, Vt, VtBackendError, VtBackendKind, VtCheckpoint, VtInput, VtSnapshot,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -144,6 +144,44 @@ pub enum EngineEvent {
     QueryResponseFailed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScreenBoundary {
+    Status(ProgramState),
+    Exit,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScreenObservation {
+    pub boundary: ScreenBoundary,
+    pub text: String,
+}
+
+type ScreenFilter = Arc<dyn Fn(String) -> Option<String> + Send + Sync>;
+const MAX_PENDING_SCREENS: usize = 16;
+const MAX_OBSERVED_SCREEN_BYTES: usize = 16 * 1024;
+
+struct ScreenObservations {
+    filter: ScreenFilter,
+    pending: VecDeque<ScreenObservation>,
+}
+
+impl ScreenObservations {
+    fn has_room(&self) -> bool {
+        self.pending.len() < MAX_PENDING_SCREENS
+    }
+
+    fn record(&mut self, boundary: ScreenBoundary, text: String) -> bool {
+        if self.has_room()
+            && let Some(text) = (self.filter)(text)
+            && text.len() <= MAX_OBSERVED_SCREEN_BYTES
+            && self.pending.back().is_none_or(|last| last.text != text)
+        {
+            self.pending.push_back(ScreenObservation { boundary, text });
+        }
+        self.has_room()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AttachFrame {
     Data { stream_offset: u64, bytes: Vec<u8> },
@@ -247,12 +285,52 @@ impl TermManager {
     }
 
     pub async fn spawn(&self, spec: TermSpawnSpec) -> Result<TermId, TermError> {
+        self.spawn_inner(spec, None).await
+    }
+
+    /// Observes complete visible text at OSC boundaries and exit for a fresh PTY.
+    /// Host policy filters text before it can enter the bounded observation queue.
+    /// The guard expires on input, loss of continuity, or loss of this connection.
+    pub async fn spawn_with_screen_observations(
+        &self,
+        spec: TermSpawnSpec,
+        filter: impl Fn(String) -> Option<String> + Send + Sync + 'static,
+    ) -> Result<TermId, TermError> {
+        self.spawn_inner(spec, Some(Arc::new(filter))).await
+    }
+
+    async fn spawn_inner(
+        &self,
+        spec: TermSpawnSpec,
+        filter: Option<ScreenFilter>,
+    ) -> Result<TermId, TermError> {
         if !spec.size.is_valid() {
             return Err(TermError::InvalidSize);
         }
-        let Reply::Spawned(info) = self.engine.rpc().request(Command::Spawn(spec)).await? else {
+        let command = if filter.is_some() {
+            Command::SpawnObserved(spec)
+        } else {
+            Command::Spawn(spec)
+        };
+        let Reply::Spawned(info) = self.engine.rpc().request(command).await? else {
             return Err(TermError::Protocol("expected spawn receipt"));
         };
+        if let Some(filter) = filter {
+            let term = self
+                .engine
+                .get(info.id)
+                .ok_or(TermError::Protocol("missing spawned terminal"))?;
+            let mut live = term.live.lock().expect("terminal state");
+            if live.info.echo_enabled
+                && live.secret_epoch == 0
+                && live.info.state == TermState::Running
+            {
+                live.screens = Some(ScreenObservations {
+                    filter,
+                    pending: VecDeque::new(),
+                });
+            }
+        }
         self.engine
             .rpc()
             .request(Command::ReplayFrom {
@@ -359,6 +437,7 @@ impl Engine {
                 offset,
                 bytes,
                 gap,
+                screen_eligible,
             } => {
                 let term = self
                     .get(info.id)
@@ -366,23 +445,33 @@ impl Engine {
                 if let Some(gap) = gap {
                     term.gap(*offset, Some(*gap));
                 }
-                term.output(*offset, bytes);
-                term.update_info(info.clone());
+                term.output(*offset, bytes, *screen_eligible);
+                term.update_info(info.clone(), *screen_eligible);
             }
             _ => (),
         }
         Ok(())
     }
 
-    pub(crate) fn apply_output(&self, id: TermId, offset: u64, bytes: &[u8]) {
+    pub(crate) fn apply_output(
+        &self,
+        id: TermId,
+        offset: u64,
+        bytes: &[u8],
+        screen_eligible: bool,
+    ) {
         if let Some(term) = self.get(id) {
-            term.output(offset, bytes);
+            term.output(offset, bytes, screen_eligible);
         }
     }
 
-    pub(crate) fn apply_info(self: &Arc<Self>, info: TermInfo) -> Result<(), TermError> {
+    pub(crate) fn apply_info(
+        self: &Arc<Self>,
+        info: TermInfo,
+        screen_eligible: bool,
+    ) -> Result<(), TermError> {
         if let Some(term) = self.get(info.id) {
-            term.update_info(info);
+            term.update_info(info, screen_eligible);
         } else {
             let id = info.id;
             self.register(info, None)?;
@@ -397,6 +486,7 @@ impl Engine {
     pub(crate) fn disconnected(&self, state: TermState) {
         for term in self.terms.lock().expect("terminal table").values() {
             let mut live = term.live.lock().expect("terminal state");
+            live.screens = None;
             if matches!(live.info.state, TermState::Running) {
                 live.info.state = state;
                 let _ = term.events.send(EngineEvent::Lifecycle(state));
@@ -435,6 +525,7 @@ struct Live {
     last_draft_input: Option<Instant>,
     secret_epoch: u64,
     replay_gap: Option<ReplayGap>,
+    screens: Option<ScreenObservations>,
 }
 
 impl Live {
@@ -482,6 +573,7 @@ impl Live {
             last_draft_input: None,
             secret_epoch: 0,
             replay_gap: None,
+            screens: None,
         })
     }
 
@@ -514,6 +606,10 @@ impl Live {
         kind: WriteKind,
         segments: Vec<WriteSegment>,
     ) -> Result<(u64, Command), TermError> {
+        if !matches!(kind, WriteKind::Query) {
+            // No classification survives a PTY application echoing or transforming input.
+            self.screens = None;
+        }
         self.write_id = next(self.write_id)?;
         Ok((
             self.write_id,
@@ -550,6 +646,7 @@ impl Terminal {
     }
 
     fn apply_gap(&self, live: &mut Live, resumed_at: u64, replay_gap: Option<ReplayGap>) {
+        live.screens = None;
         live.vt.skip_to(resumed_at);
         if let Some(gap) = replay_gap {
             live.replay_gap = Some(gap);
@@ -561,13 +658,33 @@ impl Terminal {
         let _ = self.frames.send(AttachFrame::ResyncRequired);
     }
 
-    fn output(&self, offset: u64, bytes: &[u8]) {
+    fn output(&self, offset: u64, bytes: &[u8], screen_eligible: bool) {
         let mut live = self.live.lock().expect("terminal state");
+        if !screen_eligible {
+            live.screens = None;
+        }
         if live.vt.raw_offset() != offset {
             self.apply_gap(&mut live, offset, None);
         }
         let continuous = live.vt.is_continuous();
-        let update = live.vt.feed(bytes);
+        let Live { vt, screens, .. } = &mut *live;
+        let update = if let Some(screens) = screens
+            && screens.has_room()
+        {
+            let mut remaining = MAX_PENDING_SCREENS;
+            vt.feed_observing(
+                bytes,
+                Some(&mut |state, text| {
+                    remaining -= 1;
+                    screens.record(ScreenBoundary::Status(state), text) && remaining != 0
+                }),
+            )
+        } else {
+            vt.feed(bytes)
+        };
+        if !live.vt.is_continuous() {
+            live.screens = None;
+        }
         live.info.raw_offset = live.vt.raw_offset();
         if continuous && !live.vt.is_continuous() {
             let _ = self.events.send(EngineEvent::ScreenGap);
@@ -590,7 +707,7 @@ impl Terminal {
         self.updates.send_replace(());
     }
 
-    fn update_info(&self, mut info: TermInfo) {
+    fn update_info(&self, mut info: TermInfo, screen_eligible: bool) {
         let mut live = self.live.lock().expect("terminal state");
         if info.layout_epoch > live.info.layout_epoch && info.size.is_valid() {
             let continuous = live.vt.is_continuous();
@@ -606,6 +723,14 @@ impl Terminal {
         if live.info.echo_enabled && !info.echo_enabled {
             live.secret_epoch = live.secret_epoch.saturating_add(1);
         }
+        if !screen_eligible
+            || !info.echo_enabled
+            || !live.vt.is_continuous()
+            || matches!(info.state, TermState::Unknown | TermState::Lost)
+            || matches!(info.state, TermState::Exited(exit) if exit.output_discarded)
+        {
+            live.screens = None;
+        }
         let pgid = info.identity.pgid;
         if info.interactive_shell
             && info.foreground_pgid == Some(pgid)
@@ -618,6 +743,15 @@ impl Terminal {
             let _ = self.events.send(EngineEvent::Terminal(event));
         }
         if info.state != live.info.state {
+            let Live { vt, screens, .. } = &mut *live;
+            if matches!(info.state, TermState::Exited(_))
+                && info.raw_offset == vt.raw_offset()
+                && let Some(observer) = screens
+                && observer.has_room()
+                && let Some(text) = vt.settled_text()
+            {
+                observer.record(ScreenBoundary::Exit, text);
+            }
             let _ = self.events.send(EngineEvent::Lifecycle(info.state));
         }
         if matches!(info.state, TermState::Exited(exit) if exit.output_discarded) {
@@ -972,6 +1106,60 @@ impl TermHandle {
             .expect("terminal state")
             .vt
             .read_screen(history_lines)
+    }
+
+    /// Returns the next host-filtered candidate without releasing it.
+    pub fn screen_observation(&self) -> Option<ScreenObservation> {
+        self.term
+            .live
+            .lock()
+            .expect("terminal state")
+            .screens
+            .as_ref()?
+            .pending
+            .front()
+            .cloned()
+    }
+
+    /// Release a candidate after the host has handled it.
+    pub fn acknowledge_screen_observation(&self, observation: &ScreenObservation) {
+        let mut live = self.term.live.lock().expect("terminal state");
+        if let Some(screens) = &mut live.screens
+            && screens.pending.front() == Some(observation)
+        {
+            screens.pending.pop_front();
+        }
+    }
+
+    /// Returns the current host-filtered screen if this fresh observation is still eligible.
+    pub async fn observe_screen_now(&self) -> Result<Option<String>, TermError> {
+        if self
+            .term
+            .live
+            .lock()
+            .expect("terminal state")
+            .screens
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Reply::ScreenPosition(position) = self
+            .engine
+            .rpc()
+            .request(Command::CheckScreen { term: self.term.id })
+            .await?
+        else {
+            return Err(TermError::Protocol("expected holder screen position"));
+        };
+        let live = self.term.live.lock().expect("terminal state");
+        if position != Some((live.vt.raw_offset(), live.info.layout_epoch)) {
+            return Ok(None);
+        }
+        let text = live
+            .screens
+            .as_ref()
+            .and_then(|screens| (screens.filter)(live.vt.settled_text()?));
+        Ok(text.filter(|text| text.len() <= MAX_OBSERVED_SCREEN_BYTES))
     }
 
     pub fn fetch_scrollback(&self, before_line: u64, limit: usize) -> ScrollbackPage {
