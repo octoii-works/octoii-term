@@ -4,13 +4,16 @@ use super::backend::paged::PagedBackend;
 use super::backend::{VtBackend, VtBackendError};
 use super::framer::{Framer, Token};
 use super::{
-    DisplayMetrics, IncompleteReason, InputModes, ProgramState, ProgramStatus, ScreenCursor,
-    ScreenSnapshot, ScrollbackPage, TermEvent, TermMeta, UntrustedResumeHint, VtBackendKind,
-    VtInput, VtRenderDamage, VtRenderUpdate, VtSnapshot, VtUpdate,
+    DisplayMetrics, IncompleteReason, InputModes, ProgramState, ProgramStatus, ProgressState,
+    ProgressUpdate, ScreenCursor, ScreenSnapshot, ScrollbackPage, ShellBoundary, TermEvent,
+    TermMeta, TermNotification, UntrustedResumeHint, VtBackendKind, VtInput, VtRenderDamage,
+    VtRenderUpdate, VtSnapshot, VtUpdate,
 };
 use crate::PtySize;
 
 const STATUS_CHARS: usize = 256;
+const NOTIFICATION_TITLE_CHARS: usize = 256;
+const NOTIFICATION_BODY_CHARS: usize = 1024;
 
 // One enum dispatch enters a monomorphized interpreter for an entire input chunk.
 // The boxes own backend state for the lifetime of a terminal; there is no per-token vtable call.
@@ -559,9 +562,39 @@ impl<B: VtBackend> Interpreter<B> {
                 self.meta.cwd_hint = Some(cwd.clone());
                 TermEvent::CwdChanged(cwd)
             }
+            Some(9) if value == b"4" || value.starts_with(b"4;") => {
+                let Some(progress) = value.strip_prefix(b"4;").and_then(progress_update) else {
+                    return;
+                };
+                self.meta.progress = (progress.state != ProgressState::Clear).then_some(progress);
+                TermEvent::Progress(progress)
+            }
+            Some(9 | 777 | 133) if output.is_none() => return,
+            Some(9) => {
+                let Some(event) = notification(None, value) else {
+                    return;
+                };
+                event
+            }
             Some(number @ 10..=12) => {
                 self.dynamic_colors(number, value, output.as_deref_mut());
                 return;
+            }
+            Some(133) => {
+                let Some(boundary) = shell_boundary(value) else {
+                    return;
+                };
+                TermEvent::ShellBoundary(boundary)
+            }
+            Some(777) => {
+                let Some((title, body)) = value.strip_prefix(b"notify;").and_then(split_parameter)
+                else {
+                    return;
+                };
+                let Some(event) = notification(Some(title), body) else {
+                    return;
+                };
+                event
             }
             Some(7501) => {
                 let Some(event) = self.program_status(value) else {
@@ -779,10 +812,70 @@ fn decimal(bytes: &[u8]) -> Option<u16> {
     str::from_utf8(bytes).ok()?.parse().ok()
 }
 
+fn split_parameter(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let separator = memchr::memchr(b';', bytes)?;
+    Some((&bytes[..separator], &bytes[separator + 1..]))
+}
+
+fn progress_update(value: &[u8]) -> Option<ProgressUpdate> {
+    let (state, percentage) = split_parameter(value)
+        .map_or((value, None), |(state, percentage)| {
+            (state, Some(percentage))
+        });
+    let state = match state {
+        b"0" => ProgressState::Clear,
+        b"1" => ProgressState::Normal,
+        b"2" => ProgressState::Error,
+        b"3" => ProgressState::Indeterminate,
+        b"4" => ProgressState::Paused,
+        _ => return None,
+    };
+    let progress = match percentage {
+        Some(bytes) => Some(u8::try_from(decimal(bytes)?).ok().filter(|n| *n <= 100)?),
+        None => None,
+    };
+    Some(ProgressUpdate { state, progress })
+}
+
+fn notification(title: Option<&[u8]>, body: &[u8]) -> Option<TermEvent> {
+    let title = title.map(|bytes| plain_text(bytes, NOTIFICATION_TITLE_CHARS));
+    let body = plain_text(body, NOTIFICATION_BODY_CHARS);
+    if body.is_empty() && title.as_deref().is_none_or(str::is_empty) {
+        return None;
+    }
+    Some(TermEvent::Notification(TermNotification { title, body }))
+}
+
+fn shell_boundary(value: &[u8]) -> Option<ShellBoundary> {
+    Some(match value {
+        b"A" => ShellBoundary::PromptStart,
+        b"B" => ShellBoundary::CommandStart,
+        b"C" => ShellBoundary::CommandExecuted,
+        b"D" => ShellBoundary::CommandFinished { exit_code: None },
+        _ => {
+            let code = value.strip_prefix(b"D;")?;
+            let digits = code.strip_prefix(b"-").unwrap_or(code);
+            if !digits.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let exit_code = str::from_utf8(code).ok()?.parse().ok()?;
+            ShellBoundary::CommandFinished {
+                exit_code: Some(exit_code),
+            }
+        }
+    })
+}
+
 fn plain_text(bytes: &[u8], max_chars: usize) -> String {
     String::from_utf8_lossy(bytes)
         .chars()
-        .filter(|ch| !ch.is_control())
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
         .take(max_chars)
         .collect()
 }

@@ -23,8 +23,8 @@ enum State {
     DcsPrefix,
     Opaque,
     OpaqueEscape,
-    Tmux,
-    TmuxEscape,
+    Passthrough,
+    PassthroughEscape,
 }
 
 impl State {
@@ -38,14 +38,18 @@ impl State {
         Self::DcsPrefix,
         Self::Opaque,
         Self::OpaqueEscape,
-        Self::Tmux,
-        Self::TmuxEscape,
+        Self::Passthrough,
+        Self::PassthroughEscape,
     ];
 
     const fn is_opaque(self) -> bool {
         matches!(
             self,
-            Self::DcsPrefix | Self::Opaque | Self::OpaqueEscape | Self::Tmux | Self::TmuxEscape
+            Self::DcsPrefix
+                | Self::Opaque
+                | Self::OpaqueEscape
+                | Self::Passthrough
+                | Self::PassthroughEscape
         )
     }
 
@@ -91,7 +95,7 @@ const fn transition(state: State, byte: u8) -> Action {
     use Action::*;
     use State::*;
 
-    if matches!(byte, 0x18 | 0x1a) && !matches!(state, Tmux | TmuxEscape) {
+    if matches!(byte, 0x18 | 0x1a) && !matches!(state, Passthrough | PassthroughEscape) {
         return Start(Ground);
     }
     let width = utf8_width(byte);
@@ -104,11 +108,11 @@ const fn transition(state: State, byte: u8) -> Action {
     if state.is_osc() {
         return match (state, byte) {
             (_, 0x07 | 0x9c) | (OscEscape, b'\\') => FinishString,
-            (_, 0x1b) => Continue(OscEscape),
+            (OscEscape, 0x1b) => Append(OscEscape),
+            (Osc, 0x1b) => Continue(OscEscape),
             (OscEscape, b' '..=b'~') => EscapeFromOsc,
-            (Osc, b' '..=b'~') => Append(Osc),
-            (OscEscape, _) => Continue(Osc),
-            _ => Ignore,
+            // Preserve controls for length accounting and field validation.
+            _ => Append(Osc),
         };
     }
 
@@ -142,14 +146,14 @@ const fn opaque_transition(state: State, byte: u8) -> Action {
     use State::*;
 
     match (state, byte) {
-        // tmux frames passthrough with a single ESC followed by a backslash.
+        // The multiplexer frames passthrough with a single ESC followed by a backslash.
         // CAN, SUB, C1 ST and paired ESC bytes belong to its opaque payload.
-        (Tmux | TmuxEscape, 0x9c) => Continue(Tmux),
-        (_, 0x9c) | (OpaqueEscape | TmuxEscape, b'\\') => FinishString,
-        (TmuxEscape, 0x1b) => Continue(Tmux),
-        (Tmux, 0x1b) => Continue(TmuxEscape),
+        (Passthrough | PassthroughEscape, 0x9c) => Continue(Passthrough),
+        (_, 0x9c) | (OpaqueEscape | PassthroughEscape, b'\\') => FinishString,
+        (PassthroughEscape, 0x1b) => Continue(Passthrough),
+        (Passthrough, 0x1b) => Continue(PassthroughEscape),
         (_, 0x1b) => Continue(OpaqueEscape),
-        (TmuxEscape, _) => Continue(Tmux),
+        (PassthroughEscape, _) => Continue(Passthrough),
         (OpaqueEscape, _) => Continue(Opaque),
         (DcsPrefix, _) => CheckDcsPrefix,
         _ => Ignore,
@@ -184,7 +188,7 @@ impl Framer {
                             continue;
                         }
                     }
-                    State::Osc | State::Opaque | State::Tmux if printable_ascii(byte) => {
+                    State::Osc | State::Opaque | State::Passthrough if printable_ascii(byte) => {
                         let delimiter =
                             memchr3(b'\x1b', b'\x07', b'\x9c', input).unwrap_or(input.len());
                         let end = ascii_prefix(&input[..delimiter], AsciiRun::Printable);
@@ -211,18 +215,28 @@ impl Framer {
                     let utf8 = self.utf8;
                     let bytes = &utf8[..self.utf8_len];
                     self.utf8_len = 0;
-                    match str::from_utf8(bytes) {
-                        Ok(_) if matches!(bytes, [0xc2, 0x80..=0x9f]) => {
-                            self.dispatch(bytes[1], emit);
+                    if self.state.is_osc() && bytes != b"\xc2\x9c" {
+                        self.text(bytes, emit);
+                    } else {
+                        match str::from_utf8(bytes) {
+                            Ok(_) if matches!(bytes, [0xc2, 0x80..=0x9f]) => {
+                                self.dispatch(bytes[1], emit);
+                            }
+                            Ok(_) => self.text(bytes, emit),
+                            Err(_) => self.text(b"?", emit),
                         }
-                        Ok(_) => self.text(bytes, emit),
-                        Err(_) => self.text(b"?", emit),
                     }
                 }
                 return;
             }
-            self.utf8_len = 0;
-            self.text(b"?", emit);
+            let len = std::mem::take(&mut self.utf8_len);
+            let utf8 = self.utf8;
+            let bytes = if self.state.is_osc() {
+                &utf8[..len]
+            } else {
+                b"?"
+            };
+            self.text(bytes, emit);
         }
 
         self.dispatch(byte, emit);
@@ -243,6 +257,9 @@ impl Framer {
             Start(state) => self.start(state),
             Continue(state) => self.state = state,
             Append(state) => {
+                if self.state == State::OscEscape && state == State::Osc {
+                    self.append(b"\x1b");
+                }
                 self.append(&[byte]);
                 self.state = state;
             }
@@ -258,8 +275,13 @@ impl Framer {
                 self.start(State::Ground);
             }
             FinishString => {
-                if self.state.is_osc() && !self.overflowed {
-                    emit(Token::Osc(&self.sequence));
+                if self.state.is_osc() {
+                    if self.state == State::OscEscape && byte != b'\\' {
+                        self.append(b"\x1b");
+                    }
+                    if !self.overflowed {
+                        emit(Token::Osc(&self.sequence));
+                    }
                 }
                 self.start(State::Ground);
             }
@@ -280,7 +302,7 @@ impl Framer {
         }
         self.dcs_prefix_len += 1;
         if self.dcs_prefix_len == PREFIX.len() {
-            self.state = State::Tmux;
+            self.state = State::Passthrough;
         }
     }
 
@@ -288,9 +310,13 @@ impl Framer {
         match self.state {
             State::Ground => emit(Token::Text(bytes)),
             State::Osc => self.append(bytes),
-            State::OscEscape => self.state = State::Osc,
+            State::OscEscape => {
+                self.append(b"\x1b");
+                self.append(bytes);
+                self.state = State::Osc;
+            }
             State::DcsPrefix | State::OpaqueEscape => self.state = State::Opaque,
-            State::TmuxEscape => self.state = State::Tmux,
+            State::PassthroughEscape => self.state = State::Passthrough,
             _ => {}
         }
     }
@@ -469,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn tmux_nested_st_is_opaque_and_overlong_osc_stays_discarded() {
+    fn nested_passthrough_st_is_opaque_and_overlong_osc_stays_discarded() {
         let mut framer = Framer::default();
         let mut tokens = Vec::new();
         for part in [

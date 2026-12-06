@@ -7,7 +7,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use octoii_term::protocol::AUTH_TOKEN_LEN;
-use octoii_term::vt::{Color, TermEvent};
+use octoii_term::vt::{
+    Color, ProgressState, ProgressUpdate, ShellBoundary, TermEvent, TermNotification,
+};
 use octoii_term::{
     AttachFrame, BOOTSTRAP_ACK, CancelReason, DeliveryMode, EngineEvent, HolderAuthToken,
     InjectorPrincipal, KeyInput, SendOutcome, TermError, TermHandle, TermManager, TermOptions,
@@ -206,6 +208,63 @@ async fn attached_viewer_waits_for_ground_and_gets_no_clipboard_or_queries() {
         || matches!(term.info().state, TermState::Exited(exit) if exit.code == Some(0)),
     )
     .await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn holder_delivers_standard_osc_signals_as_terminal_events() {
+    let fixture = Fixture::start(TermOptions::default()).await;
+    let gate = fixture.path("signals");
+    let term = fixture
+        .shell(
+            r#"
+            printf 'ready\n'
+            while [ ! -e "$1" ]; do sleep 0.01; done
+            printf '\033]9;quiet notice\007\033]9;4;1;40\033\\'
+            printf '\033]777;notify;Build;finished\007'
+            printf '\033]133;C\033\\visible\033]133;D;0\007'
+            "#,
+            &[&gate],
+        )
+        .await;
+    wait_for("the shell to reach the gate", || {
+        term.read_screen(0).visible_text.contains("ready")
+    })
+    .await;
+    let mut events = term.subscribe_events();
+    release(&gate);
+
+    let progress = ProgressUpdate {
+        state: ProgressState::Normal,
+        progress: Some(40),
+    };
+    let expected = [
+        TermEvent::Notification(TermNotification {
+            title: None,
+            body: "quiet notice".into(),
+        }),
+        TermEvent::Progress(progress),
+        TermEvent::Notification(TermNotification {
+            title: Some("Build".into()),
+            body: "finished".into(),
+        }),
+        TermEvent::ShellBoundary(ShellBoundary::CommandExecuted),
+        TermEvent::ShellBoundary(ShellBoundary::CommandFinished { exit_code: Some(0) }),
+    ];
+    timeout(LIMIT, async {
+        for expected in expected {
+            loop {
+                if let EngineEvent::Terminal(event) = events.recv().await.unwrap() {
+                    assert_eq!(event, expected);
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("standard OSC events arrived");
+    assert_eq!(term.meta().progress, Some(progress));
+    assert_eq!(term.read_screen(0).visible_text, "ready\nvisible");
     fixture.finish().await;
 }
 

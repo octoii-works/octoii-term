@@ -106,6 +106,42 @@ pub struct ProgramStatus {
     pub message: String,
 }
 
+/// Display text supplied by a process over OSC 9 or OSC 777.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TermNotification {
+    pub title: Option<String>,
+    pub body: String,
+}
+
+/// The state reported by an OSC 9;4 progress frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressState {
+    Clear,
+    Normal,
+    Error,
+    Indeterminate,
+    Paused,
+}
+
+/// A process-reported progress update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProgressUpdate {
+    pub state: ProgressState,
+    /// Percentage in 0..=100 when the frame supplies a value.
+    pub progress: Option<u8>,
+}
+
+/// A boundary reported by OSC 133 in the order it arrived on the PTY.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellBoundary {
+    PromptStart,
+    CommandStart,
+    CommandExecuted,
+    CommandFinished { exit_code: Option<i32> },
+}
+
 /// Program-provided display text. Only the embedding host can authorize a resume.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct UntrustedResumeHint {
@@ -119,6 +155,8 @@ pub struct TermMeta {
     pub resume_hint: Option<UntrustedResumeHint>,
     pub cwd_hint: Option<String>,
     pub title: Option<String>,
+    /// The latest progress report, cleared by OSC 9;4;0.
+    pub progress: Option<ProgressUpdate>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -128,6 +166,9 @@ pub enum TermEvent {
     ResumeHintChanged(UntrustedResumeHint),
     CwdChanged(String),
     TitleChanged(String),
+    Notification(TermNotification),
+    Progress(ProgressUpdate),
+    ShellBoundary(ShellBoundary),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
