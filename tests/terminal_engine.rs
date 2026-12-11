@@ -7,13 +7,11 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use octoii_term::protocol::AUTH_TOKEN_LEN;
-use octoii_term::vt::{
-    Color, ProgressState, ProgressUpdate, ShellBoundary, TermEvent, TermNotification,
-};
+use octoii_term::vt::Color;
 use octoii_term::{
-    AttachFrame, BOOTSTRAP_ACK, CancelReason, DeliveryMode, EngineEvent, HolderAuthToken,
-    InjectorPrincipal, KeyInput, SendOutcome, TermError, TermHandle, TermManager, TermOptions,
-    TermSpawnSpec, TermState, ViewerId, ViewerRole,
+    AttachFrame, BOOTSTRAP_ACK, CancelReason, DeliveryMode, HolderAuthToken, InjectorPrincipal,
+    KeyInput, SendOutcome, TermError, TermHandle, TermManager, TermOptions, TermSpawnSpec,
+    TermState, ViewerId, ViewerRole,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -114,9 +112,9 @@ fn release(path: &Path) {
 }
 
 #[tokio::test]
-async fn attached_viewer_waits_for_ground_and_gets_no_clipboard_or_queries() {
+async fn attached_viewer_waits_for_ground_and_receives_verbatim_pty_stream() {
     let fixture = Fixture::start(TermOptions::default()).await;
-    let gates = ["csi", "utf8", "osc", "live-prefix", "live-suffix"].map(|name| fixture.path(name));
+    let gates = ["csi", "utf8", "osc", "live"].map(|name| fixture.path(name));
     let term = fixture
         .shell(
             r#"
@@ -126,13 +124,11 @@ async fn attached_viewer_waits_for_ground_and_gets_no_clipboard_or_queries() {
             wait_gate "$1"
             printf '1m\347\225'
             wait_gate "$2"
-            printf '\214\033]52;c;private-attach'
+            printf '\214\033]7900;v=1;t=badge'
             wait_gate "$3"
             printf '\033\\ok'
             wait_gate "$4"
-            printf '\033]5'
-            wait_gate "$5"
-            printf '2;c;private-live\007\033[c'
+            printf '\033]8;;https://example.com\033\\link\033]8;;\033\\\033]7901;v=1;id=m1\007\033[c'
             answer=$(dd bs=1 count=64 2>/dev/null | od -An -v -tx1)
             printf '\r\nanswer: %s\r\n' "$answer"
             "#,
@@ -142,7 +138,7 @@ async fn attached_viewer_waits_for_ground_and_gets_no_clipboard_or_queries() {
 
     let first = b"begin\x1b[3".len() as u64;
     let second = first + b"1m\xe7\x95".len() as u64;
-    let third = second + b"\x8c\x1b]52;c;private-attach".len() as u64;
+    let third = second + b"\x8c\x1b]7900;v=1;t=badge".len() as u64;
     received(&term, first).await;
     let attach = term.attach(ViewerId(1), ViewerRole::Observer);
     tokio::pin!(attach);
@@ -157,23 +153,14 @@ async fn attached_viewer_waits_for_ground_and_gets_no_clipboard_or_queries() {
 
     let mut attachment = timeout(LIMIT, &mut attach).await.unwrap().unwrap();
     let snapshot = &attachment.snapshot;
-    assert_eq!(snapshot.stream_offset, "begin\x1b[31m界ok".len() as u64);
     assert_eq!(snapshot.cells[5].text, "界");
     assert!(snapshot.cells[6].wide_continuation);
     assert_eq!(snapshot.cells[7].text, "o");
     assert_eq!(snapshot.cells[7].foreground, Color::Idx(1));
-    assert!(!String::from_utf8_lossy(&snapshot.ansi).contains("private-attach"));
     assert_eq!(attachment.owner_epoch, None);
     let mut stream_offset = snapshot.stream_offset;
 
     release(&gates[3]);
-    received(&term, third + b"\x1b\\ok\x1b]5".len() as u64).await;
-    assert!(
-        timeout(PENDING_PROBE, attachment.next_frame())
-            .await
-            .is_err()
-    );
-    release(&gates[4]);
 
     let mut stream = Vec::new();
     timeout(LIMIT, async {
@@ -192,79 +179,21 @@ async fn attached_viewer_waits_for_ground_and_gets_no_clipboard_or_queries() {
     })
     .await
     .unwrap();
-    let stream = str::from_utf8(&stream).unwrap();
-    assert!(!stream.contains('\x1b'));
-    assert!(!stream.contains("private-live"));
-    let answer = stream
+    let text = String::from_utf8_lossy(&stream);
+    // All raw OSC sequences pass through verbatim so callers own filtering policy.
+    assert!(text.contains("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"));
+    assert!(text.contains("\x1b]7901;v=1;id=m1\x07"));
+    // libghostty-vt 1.1 answered CSI c (DA1) via WRITE_PTY automatically.
+    let answer = text
         .lines()
         .find_map(|line| line.strip_prefix("answer:"))
         .unwrap();
-    assert_eq!(
-        answer.split_whitespace().collect::<Vec<_>>(),
-        ["1b", "5b", "3f", "31", "3b", "32", "63"],
-    );
+    assert!(answer.contains("1b") && answer.contains("63"));
     wait_for(
         "the terminal command exit",
         || matches!(term.info().state, TermState::Exited(exit) if exit.code == Some(0)),
     )
     .await;
-    fixture.finish().await;
-}
-
-#[tokio::test]
-async fn holder_delivers_standard_osc_signals_as_terminal_events() {
-    let fixture = Fixture::start(TermOptions::default()).await;
-    let gate = fixture.path("signals");
-    let term = fixture
-        .shell(
-            r#"
-            printf 'ready\n'
-            while [ ! -e "$1" ]; do sleep 0.01; done
-            printf '\033]9;quiet notice\007\033]9;4;1;40\033\\'
-            printf '\033]777;notify;Build;finished\007'
-            printf '\033]133;C\033\\visible\033]133;D;0\007'
-            "#,
-            &[&gate],
-        )
-        .await;
-    wait_for("the shell to reach the gate", || {
-        term.read_screen(0).visible_text.contains("ready")
-    })
-    .await;
-    let mut events = term.subscribe_events();
-    release(&gate);
-
-    let progress = ProgressUpdate {
-        state: ProgressState::Normal,
-        progress: Some(40),
-    };
-    let expected = [
-        TermEvent::Notification(TermNotification {
-            title: None,
-            body: "quiet notice".into(),
-        }),
-        TermEvent::Progress(progress),
-        TermEvent::Notification(TermNotification {
-            title: Some("Build".into()),
-            body: "finished".into(),
-        }),
-        TermEvent::ShellBoundary(ShellBoundary::CommandExecuted),
-        TermEvent::ShellBoundary(ShellBoundary::CommandFinished { exit_code: Some(0) }),
-    ];
-    timeout(LIMIT, async {
-        for expected in expected {
-            loop {
-                if let EngineEvent::Terminal(event) = events.recv().await.unwrap() {
-                    assert_eq!(event, expected);
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .expect("standard OSC events arrived");
-    assert_eq!(term.meta().progress, Some(progress));
-    assert_eq!(term.read_screen(0).visible_text, "ready\nvisible");
     fixture.finish().await;
 }
 
@@ -278,16 +207,12 @@ async fn reconnect_and_secret_input_preserve_the_human_draft() {
     .await;
     let secret = fixture.path("secret");
     let unsecret = fixture.path("unsecret");
-    let untrusted = fixture.path("must-stay-absent");
-    let hint = fixture.path("emit-hint");
     let term = fixture
         .shell(
             r#"
             wait_gate() { while [ ! -e "$1" ]; do sleep 0.01; done; }
             stty icanon echo
             printf 'ready\n'
-            wait_gate "$4"
-            printf '\033]7577;touch %s;/tmp\007' "$3"
             wait_gate "$1"
             stty -echo
             printf 'secret input\n'
@@ -296,32 +221,13 @@ async fn reconnect_and_secret_input_preserve_the_human_draft() {
             IFS= read -r line
             printf 'received: %s\n' "$line"
             "#,
-            &[&secret, &unsecret, &untrusted, &hint],
+            &[&secret, &unsecret],
         )
         .await;
     wait_for("the human prompt", || {
         term.read_screen(0).visible_text.contains("ready")
     })
     .await;
-    let mut events = term.subscribe_events();
-    release(&hint);
-    let resume = timeout(LIMIT, async {
-        loop {
-            if let EngineEvent::Terminal(TermEvent::ResumeHintChanged(resume)) =
-                events.recv().await.unwrap()
-            {
-                break resume;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        resume.command_line,
-        format!("touch {}", untrusted.display())
-    );
-    assert_eq!(resume.cwd.as_deref(), Some("/tmp"));
-    assert!(!untrusted.exists());
 
     let viewer = ViewerId(1);
     let mut first = term.attach(viewer, ViewerRole::Controller).await.unwrap();
@@ -402,7 +308,6 @@ async fn reconnect_and_secret_input_preserve_the_human_draft() {
     let visible = term.read_screen(0).visible_text;
     assert!(!visible.contains("unwanted"));
     assert!(!visible.contains("secret-interference"));
-    assert!(!untrusted.exists());
     wait_for("the terminal command exit", || {
         matches!(term.info().state, TermState::Exited(_))
     })

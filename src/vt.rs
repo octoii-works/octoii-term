@@ -1,33 +1,54 @@
-//! Authority for terminal rendering, queries, and the filtered Viewer stream.
+//! Unrestricted authoritative terminal engine backed directly by `libghostty-vt 1.1.0`.
 //!
-//! Builds without `ghostty-vt` use the pure Rust backend. Enabling the feature
-//! adds Ghostty and makes it the default. [`Vt::with_backend`] lets an embedding
-//! host choose either enabled backend explicitly. The Ghostty Rust binding uses
-//! the prebuilt XCFramework on Apple platforms and Zig 0.17 on Linux. The safe
-//! native handles remain on dedicated worker threads.
-//!
-//! Backend selection is recorded in checkpoints. The framing, OSC policy and
-//! Viewer-side query suppression apply regardless of which backend is selected.
+//! All PTY output bytes pass through verbatim without opinionated sequence filtering,
+//! length caps, or application-specific OSC restrictions. Callers own any host-level
+//! protocol filtering or security policies.
 
-mod backend;
-mod framer;
-mod render;
+mod sys;
+
+use std::collections::BTreeMap;
+use std::ffi::{CStr, c_void};
+use std::ptr;
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
+use std::thread;
 
 use serde::{Deserialize, Serialize};
 
-use self::framer::Framer;
-use self::render::Renderer;
 use crate::PtySize;
+use sys::*;
 
-const CHECKPOINT_VERSION: u8 = 3;
-const CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
-const CHECKPOINT_ACTIONS: usize = 65_536;
+const CHECKPOINT_VERSION: u8 = 4;
+const HISTORY_BYTES: usize = 16 * 1024 * 1024;
+const HISTORY_LINES: usize = 10_000;
+const PAGE_LINES: usize = 256;
 
-pub use backend::{
-    KeyAction, KeyCode, KeyEvent, KeyModifiers, MouseAction, MouseButton, MouseEvent,
-    VtBackendError, VtBackendKind, VtInput, VtRenderDamage, VtRenderRow,
-};
-/// A terminal palette entry or its explicit RGB value.
+/// Returns the runtime version string reported by `libghostty-vt` (e.g. `"1.1.0"`).
+pub fn library_version() -> &'static str {
+    // SAFETY: `ghostty_version()` returns a static NUL-terminated C string.
+    let ptr = unsafe { ghostty_version() };
+    if ptr.is_null() {
+        return "unknown";
+    }
+    // SAFETY: Pointer is non-null and static NUL-terminated per libghostty-vt C ABI.
+    unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("unknown")
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum VtBackendError {
+    #[error("mouse position is outside the terminal grid")]
+    MousePosition,
+    #[error("libghostty-vt worker stopped")]
+    WorkerStopped,
+    #[error("libghostty-vt error (code {0})")]
+    Native(i32),
+    #[error("invalid checkpoint payload")]
+    InvalidCheckpoint,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Color {
     #[default]
@@ -36,7 +57,6 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
-/// The visual cursor style requested by DECSCUSR.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CursorStyle {
     #[default]
@@ -49,7 +69,6 @@ pub enum CursorStyle {
     SteadyVerticalBar,
 }
 
-/// Which pointer events the application has requested.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MouseProtocolMode {
     #[default]
@@ -60,7 +79,6 @@ pub enum MouseProtocolMode {
     AnyMotion,
 }
 
-/// Coordinate encoding for terminal mouse reports.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MouseProtocolEncoding {
     #[default]
@@ -92,90 +110,6 @@ impl Default for DisplayMetrics {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProgramState {
-    Working,
-    Blocked,
-    Idle,
-    Done,
-    Error,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ProgramStatus {
-    pub state: ProgramState,
-    pub message: String,
-}
-
-/// Display text supplied by a process over OSC 9 or OSC 777.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TermNotification {
-    pub title: Option<String>,
-    pub body: String,
-}
-
-/// The state reported by an OSC 9;4 progress frame.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProgressState {
-    Clear,
-    Normal,
-    Error,
-    Indeterminate,
-    Paused,
-}
-
-/// A process-reported progress update.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ProgressUpdate {
-    pub state: ProgressState,
-    /// Percentage in 0..=100 when the frame supplies a value.
-    pub progress: Option<u8>,
-}
-
-/// A boundary reported by OSC 133 in the order it arrived on the PTY.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShellBoundary {
-    PromptStart,
-    CommandStart,
-    CommandExecuted,
-    CommandFinished { exit_code: Option<i32> },
-}
-
-/// Program-provided display text. Only the embedding host can authorize a resume.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct UntrustedResumeHint {
-    pub command_line: String,
-    pub cwd: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TermMeta {
-    pub status: Option<ProgramStatus>,
-    pub resume_hint: Option<UntrustedResumeHint>,
-    pub cwd_hint: Option<String>,
-    pub title: Option<String>,
-    /// The latest progress report, cleared by OSC 9;4;0.
-    pub progress: Option<ProgressUpdate>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TermEvent {
-    StatusChanged(Option<ProgramStatus>),
-    ResumeHintChanged(UntrustedResumeHint),
-    CwdChanged(String),
-    TitleChanged(String),
-    Notification(TermNotification),
-    Progress(ProgressUpdate),
-    ShellBoundary(ShellBoundary),
-    /// Structured extension OSC frame (e.g. OSC 99, 633, 3008, 7501 KV, 7577 signed, 7900, 7901).
-    /// Stripped from the Viewer byte stream and surfaced only on the host event channel.
-    Osc { code: u16, payload: Vec<u8> },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum IncompleteReason {
     AltScreen,
     ReplayGap,
@@ -203,7 +137,6 @@ pub struct ScrollbackLine {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ScrollbackPage {
-    /// The selected lines in screen order, oldest first.
     pub lines: Vec<ScrollbackLine>,
     pub next_before: Option<u64>,
     pub truncated: bool,
@@ -245,19 +178,30 @@ pub struct VtSnapshot {
     pub size: PtySize,
     pub stream_offset: u64,
     pub alt_screen: bool,
-    /// Visible cells in row-major order, including empty and wide-continuation cells.
     pub cells: Vec<ScreenCell>,
-    /// One soft-wrap flag for each visible row.
     pub wrapped_rows: Vec<bool>,
     pub cursor: ScreenCursor,
     pub input_modes: InputModes,
     pub display_metrics: DisplayMetrics,
-    /// Safe ANSI visual redraw for a Viewer. Recovery uses [`VtCheckpoint`].
+    /// ANSI visual redraw sequence generated by `libghostty-vt` for viewers.
     pub ansi: Vec<u8>,
 }
 
-/// Owned rows changed since the previous render update. Full snapshots are independent.
-/// The cursor and input modes are included even if no cells changed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VtRenderDamage {
+    #[default]
+    None,
+    Rows,
+    Full,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VtRenderRow {
+    pub row: u16,
+    pub wrapped: bool,
+    pub cells: Vec<ScreenCell>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VtRenderUpdate {
     pub size: PtySize,
@@ -270,161 +214,199 @@ pub struct VtRenderUpdate {
     pub display_metrics: DisplayMetrics,
 }
 
-#[derive(Default)]
-pub struct VtUpdate {
-    /// Offset at the start of `filtered` in the Viewer stream.
-    pub stream_offset: u64,
-    pub filtered: Vec<u8>,
-    pub responses: Vec<Vec<u8>>,
-    pub events: Vec<TermEvent>,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KeyModifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub control: bool,
+    pub super_key: bool,
 }
 
-/// An opaque, bounded replay tape for reconstructing the exact engine, including
-/// an unfinished escape sequence or UTF-8 scalar. The host stores this alongside
-/// the matching holder generation and terminal identity in protected storage.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VtCheckpoint {
-    version: u8,
-    backend: VtBackendKind,
-    initial_size: PtySize,
-    tape: Vec<u8>,
-    actions: Vec<CheckpointAction>,
-    history_start: u64,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyAction {
+    Press,
+    Repeat,
+    Release,
 }
 
-impl VtCheckpoint {
-    pub fn backend(&self) -> VtBackendKind {
-        self.backend
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyCode {
+    Enter,
+    Escape,
+    Backspace,
+    Tab,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Insert,
+    Delete,
+    PageUp,
+    PageDown,
+    Character(char),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyEvent {
+    pub code: KeyCode,
+    pub action: KeyAction,
+    pub modifiers: KeyModifiers,
+}
+
+impl KeyEvent {
+    pub fn press(code: KeyCode) -> Self {
+        Self {
+            code,
+            action: KeyAction::Press,
+            modifiers: KeyModifiers::default(),
+        }
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct CheckpointAction {
-    offset: usize,
-    action: Action,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MouseAction {
+    Press,
+    Release,
+    Motion,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-enum Action {
-    Resize(PtySize),
-    SetDisplayMetrics(DisplayMetrics),
-    ClearStatus,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum VtRestoreError {
-    #[error("unsupported VT checkpoint version {0}")]
-    Version(u8),
-    #[error("VT checkpoint exceeded its replay budget")]
-    Limit,
-    #[error("invalid VT checkpoint size or action offset")]
-    Invalid,
-    #[error(transparent)]
-    Backend(#[from] VtBackendError),
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MouseEvent {
+    pub row: u16,
+    pub col: u16,
+    pub button: Option<MouseButton>,
+    pub action: MouseAction,
+    pub modifiers: KeyModifiers,
 }
 
-pub struct Vt {
-    kind: VtBackendKind,
-    framer: Framer,
-    renderer: Renderer,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VtInput {
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+}
+
+/// Output of feeding one chunk of raw PTY bytes into [`Vt`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VtUpdate {
+    pub stream_offset: u64,
+    /// Unmodified raw PTY bytes, passed through verbatim.
+    pub bytes: Vec<u8>,
+    /// Terminal query responses emitted by `libghostty-vt` (`WRITE_PTY` callback).
+    pub responses: Vec<Vec<u8>>,
+}
+
+/// Native `libghostty-vt` snapshot checkpoint for process-restart continuity.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VtCheckpoint {
+    version: u8,
+    size: PtySize,
+    metrics: DisplayMetrics,
     raw_offset: u64,
-    checkpoint: Option<VtCheckpoint>,
+    stream_offset: u64,
+    history_start: u64,
     gap: Option<IncompleteReason>,
+    snapshot: Vec<u8>,
+}
+
+// ============================================================================
+// Thread-confined libghostty-vt 1.1.0 worker pool
+// ============================================================================
+
+type Registry = BTreeMap<usize, NativeTerminal>;
+type Work = Box<dyn FnOnce(&mut Registry) + Send>;
+
+static WORKERS: LazyLock<Result<Vec<mpsc::SyncSender<Work>>, i32>> = LazyLock::new(|| {
+    let count = thread::available_parallelism().map_or(1, |c| c.get().min(4));
+    (0..count)
+        .map(|index| {
+            let (sender, receiver) = mpsc::sync_channel::<Work>(64);
+            thread::Builder::new()
+                .name(format!("octoii-vt-{index}"))
+                .spawn(move || {
+                    let mut registry = Registry::new();
+                    while let Ok(work) = receiver.recv() {
+                        work(&mut registry);
+                    }
+                })
+                .map_err(|_| GHOSTTY_OUT_OF_MEMORY)?;
+            Ok(sender)
+        })
+        .collect()
+});
+static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Default)]
+struct CachedState {
+    cursor: (u16, u16),
+    alternate: bool,
+    paste: bool,
+    ground: bool,
+    synchronized_output: bool,
+}
+
+/// Unrestricted authoritative terminal state powered directly by `libghostty-vt 1.1.0`.
+pub struct Vt {
+    id: usize,
+    worker: mpsc::SyncSender<Work>,
+    size: PtySize,
+    metrics: DisplayMetrics,
+    state: CachedState,
+    raw_offset: u64,
+    stream_offset: u64,
+    gap: Option<IncompleteReason>,
+    failed: bool,
+}
+
+impl Drop for Vt {
+    fn drop(&mut self) {
+        let id = self.id;
+        let _ = self.worker.send(Box::new(move |registry| {
+            registry.remove(&id);
+        }));
+    }
 }
 
 impl Vt {
-    /// Starts an authority at raw offset zero with a validated terminal size.
-    ///
-    /// # Panics
-    /// Panics if `size` is invalid or the default backend fails to initialize.
-    /// Use [`Vt::try_new`] to handle these errors explicitly.
-    pub fn new(size: PtySize) -> Self {
-        Self::try_new(size).expect("initialize default terminal backend")
-    }
+    pub fn new(size: PtySize) -> Result<Self, VtBackendError> {
+        let size = normalized_size(size);
+        let metrics = DisplayMetrics::default();
+        let workers = WORKERS.as_ref().map_err(|&c| VtBackendError::Native(c))?;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let worker = workers[id % workers.len()].clone();
 
-    pub fn try_new(size: PtySize) -> Result<Self, VtBackendError> {
-        Self::with_backend(size, VtBackendKind::default())
-    }
+        let state = dispatch_worker(&worker, move |registry| {
+            let native = NativeTerminal::new(size, metrics)?;
+            let state = native.state()?;
+            registry.insert(id, native);
+            Ok(state)
+        })?;
 
-    pub fn with_backend(size: PtySize, backend: VtBackendKind) -> Result<Self, VtBackendError> {
-        if !size.is_valid() {
-            return Err(VtBackendError::InvalidSize);
-        }
         Ok(Self {
-            kind: backend,
-            framer: Framer::default(),
-            renderer: Renderer::new(size, backend)?,
+            id,
+            worker,
+            size,
+            metrics,
+            state,
             raw_offset: 0,
-            checkpoint: Some(VtCheckpoint {
-                version: CHECKPOINT_VERSION,
-                backend,
-                initial_size: size,
-                tape: Vec::new(),
-                actions: Vec::new(),
-                history_start: 0,
-            }),
+            stream_offset: 0,
             gap: None,
+            failed: false,
         })
     }
 
-    pub fn backend(&self) -> VtBackendKind {
-        self.kind
-    }
-
-    pub fn encode_input(&mut self, input: &[VtInput]) -> Result<Vec<u8>, VtBackendError> {
-        self.renderer.encode_input(input)
-    }
-
-    /// Reconstructs a checkpoint without re-emitting any historical terminal reply.
-    pub fn restore(checkpoint: VtCheckpoint) -> Result<Self, VtRestoreError> {
-        if checkpoint.version != CHECKPOINT_VERSION {
-            return Err(VtRestoreError::Version(checkpoint.version));
-        }
-        if checkpoint.tape.len() > CHECKPOINT_BYTES || checkpoint.actions.len() > CHECKPOINT_ACTIONS
-        {
-            return Err(VtRestoreError::Limit);
-        }
-        if !checkpoint.initial_size.is_valid() {
-            return Err(VtRestoreError::Invalid);
-        }
-        let mut vt = Self::with_backend(checkpoint.initial_size, checkpoint.backend)?;
-        vt.checkpoint = None;
-        let mut start = 0;
-        for event in &checkpoint.actions {
-            let input = checkpoint
-                .tape
-                .get(start..event.offset)
-                .ok_or(VtRestoreError::Invalid)?;
-            vt.advance(input, false, None, None);
-            match event.action {
-                Action::Resize(size) if size.is_valid() => vt.renderer.resize(size),
-                Action::Resize(_) => return Err(VtRestoreError::Invalid),
-                Action::SetDisplayMetrics(metrics) => vt.renderer.set_metrics(metrics),
-                Action::ClearStatus => {
-                    vt.clear_status();
-                }
-            }
-            start = event.offset;
-        }
-        vt.advance(&checkpoint.tape[start..], false, None, None);
-        if !vt.is_continuous() {
-            return Err(VtRestoreError::Invalid);
-        }
-        vt.renderer
-            .restore_history_start(checkpoint.history_start)?;
-        vt.checkpoint = Some(checkpoint);
-        Ok(vt)
-    }
-
-    /// Returns a complete recovery tape when continuous history fits the replay budget.
-    pub fn checkpoint(&self) -> Option<VtCheckpoint> {
-        if !self.is_continuous() {
-            return None;
-        }
-        let mut checkpoint = self.checkpoint.clone()?;
-        checkpoint.history_start = self.renderer.history_start().ok()?;
-        Some(checkpoint)
+    pub fn size(&self) -> PtySize {
+        self.size
     }
 
     pub fn raw_offset(&self) -> u64 {
@@ -432,178 +414,1657 @@ impl Vt {
     }
 
     pub fn stream_offset(&self) -> u64 {
-        self.renderer.stream_offset()
+        self.stream_offset
     }
 
-    pub fn size(&self) -> PtySize {
-        self.renderer.size()
+    pub fn cursor_position(&self) -> (u16, u16) {
+        self.state.cursor
     }
 
-    pub fn is_continuous(&self) -> bool {
-        self.gap.is_none() && !self.renderer.failed()
-    }
-
-    pub fn at_ground(&self) -> bool {
-        self.is_continuous() && self.framer.at_ground() && self.renderer.can_snapshot()
-    }
-
-    /// Updates the PTY geometry used by the authority and its query replies.
-    ///
-    /// # Panics
-    /// Panics when `size` is outside the supported range.
-    pub fn resize(&mut self, size: PtySize) {
-        assert!(size.is_valid(), "invalid VT size");
-        if size != self.size() {
-            self.record(Action::Resize(size));
-            self.renderer.resize(size);
-        }
-    }
-
-    pub fn set_display_metrics(&mut self, metrics: DisplayMetrics) {
-        self.record(Action::SetDisplayMetrics(metrics));
-        self.renderer.set_metrics(metrics);
-    }
-
-    pub fn meta(&self) -> &TermMeta {
-        self.renderer.meta()
+    pub fn alternate_screen(&self) -> bool {
+        self.state.alternate
     }
 
     pub fn bracketed_paste(&self) -> bool {
-        self.is_continuous() && self.renderer.bracketed_paste()
+        self.state.paste
     }
 
-    /// Records the host-observed return of the foreground job to its root shell.
-    pub fn clear_status(&mut self) -> Option<TermEvent> {
-        let event = self.renderer.clear_status()?;
-        self.record(Action::ClearStatus);
-        Some(event)
+    pub fn at_ground(&self) -> bool {
+        self.state.ground
     }
 
-    /// Advances the raw cursor after missing holder output. The last known
-    /// screen is retained for an explicitly incomplete read.
-    pub fn skip_to(&mut self, raw_offset: u64) {
-        self.raw_offset = self.raw_offset.max(raw_offset);
-        self.mark_gap(IncompleteReason::ReplayGap);
+    pub fn can_snapshot(&self) -> bool {
+        !self.failed && self.gap.is_none() && self.state.ground && !self.state.synchronized_output
+    }
+
+    pub fn is_continuous(&self) -> bool {
+        !self.failed && self.gap.is_none()
     }
 
     pub fn mark_gap(&mut self, reason: IncompleteReason) {
-        self.checkpoint = None;
-        self.gap = Some(match reason {
-            IncompleteReason::ReplayGap => IncompleteReason::ReplayGap,
-            _ => IncompleteReason::ScreenGap,
-        });
+        if self.gap.is_none() {
+            self.gap = Some(reason);
+        }
     }
 
+    pub fn skip_to(&mut self, offset: u64) {
+        self.raw_offset = offset;
+        self.mark_gap(IncompleteReason::ReplayGap);
+    }
+
+    /// Feeds raw PTY bytes directly into `libghostty-vt 1.1.0` without filtering or truncation.
     pub fn feed(&mut self, bytes: &[u8]) -> VtUpdate {
-        self.feed_observing(bytes, None)
+        self.feed_with_checkpoint(bytes, None)
     }
 
-    pub(crate) fn feed_observing(
+    /// Feeds raw PTY bytes directly into `libghostty-vt 1.1.0`, optionally capturing a Ground
+    /// snapshot if the terminal reaches ground outside synchronized output (`Mode 2026`).
+    pub fn feed_with_checkpoint(
         &mut self,
         bytes: &[u8],
-        observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
+        capture_ground: Option<&mut Option<VtSnapshot>>,
     ) -> VtUpdate {
-        self.feed_with_checkpoint(bytes, observe, None)
-    }
+        let chunk_start = self.stream_offset;
+        self.raw_offset = self
+            .raw_offset
+            .checked_add(bytes.len() as u64)
+            .expect("raw PTY offset overflow");
+        self.stream_offset = self
+            .stream_offset
+            .checked_add(bytes.len() as u64)
+            .expect("terminal stream offset overflow");
 
-    pub(crate) fn feed_with_checkpoint(
-        &mut self,
-        bytes: &[u8],
-        observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
-        ground: Option<&mut Option<VtSnapshot>>,
-    ) -> VtUpdate {
-        if let Some(checkpoint) = self.checkpoint.as_mut() {
-            if bytes.len() > CHECKPOINT_BYTES - checkpoint.tape.len() {
-                self.checkpoint = None;
+        let chunk = bytes.to_vec();
+        let want_snapshot = capture_ground.is_some();
+        let size = self.size;
+        let metrics = self.metrics;
+        let stream_offset = self.stream_offset;
+
+        let res = self.call(move |native| {
+            let mut snapshot = None;
+            if want_snapshot
+                && let Some(pos) = chunk.windows(8).position(|w| w == b"\x1b[?2026l")
+            {
+                let split = pos + 8;
+                native.write_bytes(&chunk[..split])?;
+                let mid = native.state()?;
+                if mid.ground && !mid.synchronized_output {
+                    snapshot = Some(native.snapshot(size, metrics, chunk_start + split as u64)?);
+                }
+                native.write_bytes(&chunk[split..])?;
             } else {
-                checkpoint.tape.extend_from_slice(bytes);
+                native.write_bytes(&chunk)?;
+            }
+            let state = native.state()?;
+            let responses = native.take_responses();
+            if want_snapshot && snapshot.is_none() && state.ground && !state.synchronized_output {
+                snapshot = Some(native.snapshot(size, metrics, stream_offset)?);
+            }
+            Ok((state, responses, snapshot))
+        });
+
+        match res {
+            Ok((state, responses, snapshot)) => {
+                self.state = state;
+                if let (Some(slot), Some(snap)) = (capture_ground, snapshot) {
+                    *slot = Some(snap);
+                }
+                VtUpdate {
+                    stream_offset: chunk_start,
+                    bytes: bytes.to_vec(),
+                    responses,
+                }
+            }
+            Err(_) => {
+                self.failed = true;
+                VtUpdate {
+                    stream_offset: chunk_start,
+                    bytes: bytes.to_vec(),
+                    responses: Vec::new(),
+                }
             }
         }
-        self.advance(bytes, true, observe, ground)
     }
 
-    pub(crate) fn settled_text(&self) -> Option<String> {
-        self.at_ground()
-            .then(|| self.renderer.settled_text())
-            .flatten()
+    pub fn resize(&mut self, size: PtySize) {
+        let size = normalized_size(size);
+        let metrics = self.metrics;
+        match self.call(move |native| {
+            native.resize(size, metrics)?;
+            native.state()
+        }) {
+            Ok(state) => {
+                self.size = size;
+                self.state = state;
+            }
+            Err(_) => self.failed = true,
+        }
+    }
+
+    pub fn set_metrics(&mut self, metrics: DisplayMetrics) {
+        match self.call(move |native| native.set_metrics(metrics)) {
+            Ok(()) => self.metrics = metrics,
+            Err(_) => self.failed = true,
+        }
+    }
+
+    pub fn try_snapshot(&self) -> Result<Option<VtSnapshot>, VtBackendError> {
+        if !self.can_snapshot() {
+            return Ok(None);
+        }
+        let size = self.size;
+        let metrics = self.metrics;
+        let stream_offset = self.stream_offset;
+        self.call(move |native| native.snapshot(size, metrics, stream_offset))
+            .map(Some)
     }
 
     pub fn snapshot(&self) -> Option<VtSnapshot> {
         self.try_snapshot().ok().flatten()
     }
 
-    pub fn try_snapshot(&self) -> Result<Option<VtSnapshot>, VtBackendError> {
-        self.at_ground()
-            .then(|| self.renderer.snapshot())
-            .transpose()
-    }
-
     pub fn render_update(&mut self) -> Result<Option<VtRenderUpdate>, VtBackendError> {
-        if !self.at_ground() {
+        if !self.can_snapshot() {
             return Ok(None);
         }
-        self.renderer.render_update()
+        let size = self.size;
+        let metrics = self.metrics;
+        let stream_offset = self.stream_offset;
+        let alt_screen = self.state.alternate;
+        self.call(move |native| native.render_update(size, metrics, stream_offset, alt_screen))
     }
 
     pub fn read_screen(&self, history_lines: usize) -> ScreenSnapshot {
-        self.renderer.read_screen(
-            self.raw_offset,
-            self.gap.or(self
-                .renderer
-                .failed()
-                .then_some(IncompleteReason::ScreenGap)),
-            history_lines,
-        )
+        let (visible_text, history_tail) = self
+            .call(move |native| {
+                let visible = native.visible_text()?;
+                let tail = if history_lines > 0 && !native.is_alternate()? {
+                    let t = native.history.tail(native.terminal, history_lines)?;
+                    (!t.is_empty()).then_some(t)
+                } else {
+                    None
+                };
+                Ok((visible, tail))
+            })
+            .unwrap_or_default();
+
+        let incomplete_reason = self.gap.or(if self.failed {
+            Some(IncompleteReason::ScreenGap)
+        } else if self.state.alternate {
+            Some(IncompleteReason::AltScreen)
+        } else {
+            None
+        });
+
+        ScreenSnapshot {
+            cols: self.size.cols,
+            rows: self.size.rows,
+            alt_screen: self.state.alternate,
+            raw_offset: self.raw_offset,
+            visible_text,
+            history_tail,
+            incomplete_reason,
+        }
     }
 
     pub fn fetch_scrollback(&self, before_line: u64, limit: usize) -> ScrollbackPage {
-        self.renderer.fetch_scrollback(before_line, limit)
+        self.call(move |native| native.history.page(native.terminal, before_line, limit))
+            .unwrap_or(ScrollbackPage {
+                lines: Vec::new(),
+                next_before: None,
+                truncated: true,
+            })
     }
 
-    fn advance(
-        &mut self,
+    pub fn encode_input(&mut self, input: &[VtInput]) -> Result<Vec<u8>, VtBackendError> {
+        for item in input {
+            if let VtInput::Mouse(ev) = item
+                && (ev.col >= self.size.cols || ev.row >= self.size.rows)
+            {
+                return Err(VtBackendError::MousePosition);
+            }
+        }
+        let items = input.to_vec();
+        let size = self.size;
+        let metrics = self.metrics;
+        self.call(move |native| native.encode_input(&items, size, metrics))
+    }
+
+    pub fn checkpoint(&self) -> Option<VtCheckpoint> {
+        if self.failed {
+            return None;
+        }
+        let (snapshot, history_start) = self
+            .call(|native| {
+                native.history.refresh(native.terminal)?;
+                let snap = encode_terminal_snapshot(native.terminal)?;
+                Ok((snap, native.history.start))
+            })
+            .ok()?;
+
+        Some(VtCheckpoint {
+            version: CHECKPOINT_VERSION,
+            size: self.size,
+            metrics: self.metrics,
+            raw_offset: self.raw_offset,
+            stream_offset: self.stream_offset,
+            history_start,
+            gap: self.gap,
+            snapshot,
+        })
+    }
+
+    pub fn restore(checkpoint: VtCheckpoint) -> Result<Self, VtBackendError> {
+        if checkpoint.version != CHECKPOINT_VERSION || !checkpoint.size.is_valid() {
+            return Err(VtBackendError::InvalidCheckpoint);
+        }
+        let workers = WORKERS.as_ref().map_err(|&c| VtBackendError::Native(c))?;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let worker = workers[id % workers.len()].clone();
+
+        let size = checkpoint.size;
+        let metrics = checkpoint.metrics;
+        let history_start = checkpoint.history_start;
+        let snap_bytes = checkpoint.snapshot;
+
+        let state = dispatch_worker(&worker, move |registry| {
+            let native = NativeTerminal::from_snapshot(&snap_bytes, size, metrics, history_start)?;
+            let state = native.state()?;
+            registry.insert(id, native);
+            Ok(state)
+        })?;
+
+        Ok(Self {
+            id,
+            worker,
+            size,
+            metrics,
+            state,
+            raw_offset: checkpoint.raw_offset,
+            stream_offset: checkpoint.stream_offset,
+            gap: checkpoint.gap,
+            failed: false,
+        })
+    }
+
+    fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut NativeTerminal) -> Result<R, VtBackendError> + Send + 'static,
+    ) -> Result<R, VtBackendError> {
+        let id = self.id;
+        dispatch_worker(&self.worker, move |registry| {
+            let native = registry.get_mut(&id).ok_or(VtBackendError::WorkerStopped)?;
+            f(native)
+        })
+    }
+}
+
+fn dispatch_worker<R: Send + 'static>(
+    worker: &mpsc::SyncSender<Work>,
+    f: impl FnOnce(&mut Registry) -> Result<R, VtBackendError> + Send + 'static,
+) -> Result<R, VtBackendError> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    worker
+        .send(Box::new(move |registry| {
+            let _ = tx.send(f(registry));
+        }))
+        .map_err(|_| VtBackendError::WorkerStopped)?;
+    rx.recv().map_err(|_| VtBackendError::WorkerStopped)?
+}
+
+fn normalized_size(size: PtySize) -> PtySize {
+    PtySize {
+        rows: size.rows.max(1),
+        cols: size.cols.max(1),
+    }
+}
+
+fn check(code: GhosttyResult) -> Result<(), VtBackendError> {
+    if code == GHOSTTY_SUCCESS {
+        Ok(())
+    } else {
+        Err(VtBackendError::Native(code))
+    }
+}
+
+// ============================================================================
+// Direct libghostty-vt 1.1.0 native terminal instance (worker-thread confined)
+// ============================================================================
+
+struct WritePtyCollector {
+    responses: Vec<Vec<u8>>,
+}
+
+unsafe extern "C" fn on_write_pty(
+    _terminal: GhosttyTerminal,
+    userdata: *mut c_void,
+    data: *const u8,
+    len: usize,
+) {
+    if userdata.is_null() || data.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: `userdata` points to the heap-allocated `WritePtyCollector` owned by `NativeTerminal`,
+    // invoked synchronously during `ghostty_terminal_vt_write` / `resize` on the same worker thread.
+    let collector = unsafe { &mut *(userdata as *mut WritePtyCollector) };
+    // SAFETY: `data..data+len` is valid for the duration of the callback per libghostty-vt C ABI.
+    let slice = unsafe { std::slice::from_raw_parts(data, len) };
+    collector.responses.push(slice.to_vec());
+}
+
+#[derive(Default)]
+struct CapturedRow {
+    wrapped: bool,
+    cells: Vec<ScreenCell>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RenderKey {
+    size: PtySize,
+    alternate: bool,
+    cursor: ScreenCursor,
+    input_modes: InputModes,
+    metrics: DisplayMetrics,
+}
+
+struct NativeTerminal {
+    terminal: GhosttyTerminal,
+    collector: *mut WritePtyCollector,
+    render_state: GhosttyRenderState,
+    row_iter: GhosttyRenderStateRowIterator,
+    row_cells: GhosttyRenderStateRowCells,
+    key_encoder: GhosttyKeyEncoder,
+    mouse_encoder: GhosttyMouseEncoder,
+    captured_rows: Vec<CapturedRow>,
+    pending_rows: Vec<bool>,
+    pending_damage: VtRenderDamage,
+    last_render: Option<RenderKey>,
+    history: History,
+}
+
+impl Drop for NativeTerminal {
+    fn drop(&mut self) {
+        // Free history tracked ref BEFORE freeing terminal.
+        self.history.clear_tracked();
+        // SAFETY: All handles were allocated by libghostty-vt and belong exclusively to `self`.
+        unsafe {
+            ghostty_mouse_encoder_free(self.mouse_encoder);
+            ghostty_key_encoder_free(self.key_encoder);
+            ghostty_render_state_row_cells_free(self.row_cells);
+            ghostty_render_state_row_iterator_free(self.row_iter);
+            ghostty_render_state_free(self.render_state);
+            ghostty_terminal_free(self.terminal);
+            drop(Box::from_raw(self.collector));
+        }
+    }
+}
+
+impl NativeTerminal {
+    fn new(size: PtySize, metrics: DisplayMetrics) -> Result<Self, VtBackendError> {
+        let mut terminal: GhosttyTerminal = ptr::null_mut();
+        // SAFETY: Valid output pointer; null allocator selects libghostty-vt default allocator.
+        check(unsafe { ghostty_terminal_new(ptr::null(), &mut terminal, size.cols, size.rows) })?;
+        Self::wrap_terminal(terminal, size, metrics, 0)
+    }
+
+    fn from_snapshot(
         bytes: &[u8],
-        publish: bool,
-        observe: Option<&mut dyn FnMut(ProgramState, String) -> bool>,
-        ground: Option<&mut Option<VtSnapshot>>,
-    ) -> VtUpdate {
-        let mut update = VtUpdate {
-            stream_offset: self.stream_offset(),
-            ..VtUpdate::default()
-        };
-        self.raw_offset = self
-            .raw_offset
-            .checked_add(bytes.len() as u64)
-            .expect("terminal raw offset exhausted");
-        if self.is_continuous() {
-            self.renderer.advance(
-                &mut self.framer,
-                bytes,
-                publish.then_some(&mut update),
-                observe,
-                ground,
-            );
-            if self.renderer.failed() {
-                self.mark_gap(IncompleteReason::ScreenGap);
-                update.filtered.clear();
-                update.responses.clear();
-            }
-        }
-        update
+        size: PtySize,
+        metrics: DisplayMetrics,
+        history_start: u64,
+    ) -> Result<Self, VtBackendError> {
+        let mut decoder: GhosttySnapshotDecoder = ptr::null_mut();
+        check(unsafe {
+            ghostty_snapshot_decoder_new_buf(ptr::null(), &mut decoder, bytes.as_ptr(), bytes.len())
+        })?;
+        let mut terminal: GhosttyTerminal = ptr::null_mut();
+        let decode_res = unsafe { ghostty_snapshot_decoder_decode(decoder, &mut terminal) };
+        unsafe { ghostty_snapshot_decoder_free(decoder) };
+        check(decode_res)?;
+        let mut native = Self::wrap_terminal(terminal, size, metrics, history_start)?;
+        native.history.refresh(native.terminal)?;
+        Ok(native)
     }
 
-    fn record(&mut self, action: Action) {
-        if let Some(checkpoint) = self.checkpoint.as_mut() {
-            if checkpoint.actions.len() == CHECKPOINT_ACTIONS {
-                self.checkpoint = None;
-            } else {
-                checkpoint.actions.push(CheckpointAction {
-                    offset: checkpoint.tape.len(),
-                    action,
-                });
+    fn wrap_terminal(
+        terminal: GhosttyTerminal,
+        size: PtySize,
+        metrics: DisplayMetrics,
+        history_start: u64,
+    ) -> Result<Self, VtBackendError> {
+        let collector = Box::into_raw(Box::new(WritePtyCollector {
+            responses: Vec::new(),
+        }));
+
+        let init = (|| -> Result<Self, VtBackendError> {
+            unsafe {
+                let max_bytes: usize = HISTORY_BYTES;
+                let max_lines: usize = HISTORY_LINES;
+                check(ghostty_terminal_set(
+                    terminal,
+                    GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                    (&max_bytes as *const usize).cast(),
+                ))?;
+                check(ghostty_terminal_set(
+                    terminal,
+                    GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+                    (&max_lines as *const usize).cast(),
+                ))?;
+                check(ghostty_terminal_set(
+                    terminal,
+                    GHOSTTY_TERMINAL_OPT_USERDATA,
+                    collector.cast(),
+                ))?;
+                let cb: GhosttyTerminalWritePtyFn = on_write_pty;
+                check(ghostty_terminal_set(
+                    terminal,
+                    GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                    cb as *const c_void,
+                ))?;
+                check(ghostty_terminal_resize(
+                    terminal,
+                    size.cols,
+                    size.rows,
+                    u32::from(metrics.cell_width_px),
+                    u32::from(metrics.cell_height_px),
+                ))?;
+            }
+
+            let mut render_state: GhosttyRenderState = ptr::null_mut();
+            let mut row_iter: GhosttyRenderStateRowIterator = ptr::null_mut();
+            let mut row_cells: GhosttyRenderStateRowCells = ptr::null_mut();
+            let mut key_encoder: GhosttyKeyEncoder = ptr::null_mut();
+            let mut mouse_encoder: GhosttyMouseEncoder = ptr::null_mut();
+
+            unsafe {
+                check(ghostty_render_state_new(ptr::null(), &mut render_state))?;
+                if let Err(e) = check(ghostty_render_state_row_iterator_new(
+                    ptr::null(),
+                    &mut row_iter,
+                )) {
+                    ghostty_render_state_free(render_state);
+                    return Err(e);
+                }
+                if let Err(e) = check(ghostty_render_state_row_cells_new(
+                    ptr::null(),
+                    &mut row_cells,
+                )) {
+                    ghostty_render_state_row_iterator_free(row_iter);
+                    ghostty_render_state_free(render_state);
+                    return Err(e);
+                }
+                if let Err(e) = check(ghostty_key_encoder_new(ptr::null(), &mut key_encoder)) {
+                    ghostty_render_state_row_cells_free(row_cells);
+                    ghostty_render_state_row_iterator_free(row_iter);
+                    ghostty_render_state_free(render_state);
+                    return Err(e);
+                }
+                if let Err(e) = check(ghostty_mouse_encoder_new(ptr::null(), &mut mouse_encoder)) {
+                    ghostty_key_encoder_free(key_encoder);
+                    ghostty_render_state_row_cells_free(row_cells);
+                    ghostty_render_state_row_iterator_free(row_iter);
+                    ghostty_render_state_free(render_state);
+                    return Err(e);
+                }
+            }
+
+            let mut native = Self {
+                terminal,
+                collector,
+                render_state,
+                row_iter,
+                row_cells,
+                key_encoder,
+                mouse_encoder,
+                captured_rows: Vec::new(),
+                pending_rows: Vec::new(),
+                pending_damage: VtRenderDamage::None,
+                last_render: None,
+                history: History {
+                    start: history_start,
+                    count: 0,
+                    tail: None,
+                },
+            };
+            native.set_metrics(metrics)?;
+            let _ = native.take_responses();
+            Ok(native)
+        })();
+
+        if init.is_err() {
+            // SAFETY: Roll back heap allocations on failed initialization.
+            unsafe {
+                ghostty_terminal_free(terminal);
+                drop(Box::from_raw(collector));
             }
         }
+        init
     }
+
+    fn set_metrics(&mut self, metrics: DisplayMetrics) -> Result<(), VtBackendError> {
+        let fg = rgb(metrics.foreground);
+        let bg = rgb(metrics.background);
+        let cur = rgb(metrics.cursor);
+        unsafe {
+            check(ghostty_terminal_set(
+                self.terminal,
+                GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
+                (&fg as *const GhosttyColorRgb).cast(),
+            ))?;
+            check(ghostty_terminal_set(
+                self.terminal,
+                GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,
+                (&bg as *const GhosttyColorRgb).cast(),
+            ))?;
+            check(ghostty_terminal_set(
+                self.terminal,
+                GHOSTTY_TERMINAL_OPT_COLOR_CURSOR,
+                (&cur as *const GhosttyColorRgb).cast(),
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), VtBackendError> {
+        if !bytes.is_empty() {
+            // SAFETY: Valid terminal handle and byte slice.
+            unsafe {
+                ghostty_terminal_vt_write(self.terminal, bytes.as_ptr(), bytes.len());
+            }
+        }
+        let mut had_error = false;
+        check(unsafe {
+            ghostty_terminal_get(
+                self.terminal,
+                GHOSTTY_TERMINAL_DATA_VT_PROCESSING_ERROR,
+                (&mut had_error as *mut bool).cast(),
+            )
+        })?;
+        if had_error {
+            return Err(VtBackendError::Native(GHOSTTY_INVALID_VALUE));
+        }
+        Ok(())
+    }
+
+    fn resize(&mut self, size: PtySize, metrics: DisplayMetrics) -> Result<(), VtBackendError> {
+        self.history.refresh(self.terminal)?;
+        self.history.invalidate()?;
+        check(unsafe {
+            ghostty_terminal_resize(
+                self.terminal,
+                size.cols,
+                size.rows,
+                u32::from(metrics.cell_width_px),
+                u32::from(metrics.cell_height_px),
+            )
+        })?;
+        let _ = self.take_responses();
+        Ok(())
+    }
+
+    fn take_responses(&mut self) -> Vec<Vec<u8>> {
+        // SAFETY: `self.collector` is exclusively owned by `self` on this worker thread.
+        let collector = unsafe { &mut *self.collector };
+        std::mem::take(&mut collector.responses)
+    }
+
+    fn mode(&self, mode: GhosttyMode) -> Result<bool, VtBackendError> {
+        let mut cfg = GhosttyTerminalModeConfig { mode, value: false };
+        check(unsafe {
+            ghostty_terminal_get(
+                self.terminal,
+                GHOSTTY_TERMINAL_DATA_MODE,
+                (&mut cfg as *mut GhosttyTerminalModeConfig).cast(),
+            )
+        })?;
+        Ok(cfg.value)
+    }
+
+    fn is_alternate(&self) -> Result<bool, VtBackendError> {
+        let mut screen: GhosttyTerminalScreen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        check(unsafe {
+            ghostty_terminal_get(
+                self.terminal,
+                GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+                (&mut screen as *mut GhosttyTerminalScreen).cast(),
+            )
+        })?;
+        Ok(screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE)
+    }
+
+    fn state(&self) -> Result<CachedState, VtBackendError> {
+        let mut cx: u16 = 0;
+        let mut cy: u16 = 0;
+        let mut ground = false;
+        unsafe {
+            check(ghostty_terminal_get(
+                self.terminal,
+                GHOSTTY_TERMINAL_DATA_CURSOR_X,
+                (&mut cx as *mut u16).cast(),
+            ))?;
+            check(ghostty_terminal_get(
+                self.terminal,
+                GHOSTTY_TERMINAL_DATA_CURSOR_Y,
+                (&mut cy as *mut u16).cast(),
+            ))?;
+            check(ghostty_terminal_get(
+                self.terminal,
+                GHOSTTY_TERMINAL_DATA_VT_GROUND,
+                (&mut ground as *mut bool).cast(),
+            ))?;
+        }
+        Ok(CachedState {
+            cursor: (cy, cx),
+            alternate: self.is_alternate()?,
+            paste: self.mode(GHOSTTY_MODE_BRACKETED_PASTE)?,
+            ground,
+            synchronized_output: self.mode(GHOSTTY_MODE_SYNCHRONIZED_OUTPUT)?,
+        })
+    }
+
+    fn input_modes(&self) -> Result<InputModes, VtBackendError> {
+        let mouse_mode = if self.mode(GHOSTTY_MODE_MOUSE_EVENT_ANY)? {
+            MouseProtocolMode::AnyMotion
+        } else if self.mode(GHOSTTY_MODE_MOUSE_EVENT_BUTTON)? {
+            MouseProtocolMode::ButtonMotion
+        } else if self.mode(GHOSTTY_MODE_MOUSE_EVENT_NORMAL)? {
+            MouseProtocolMode::PressRelease
+        } else if self.mode(GHOSTTY_MODE_MOUSE_EVENT_X10)? {
+            MouseProtocolMode::Press
+        } else {
+            MouseProtocolMode::None
+        };
+        let mouse_encoding = if self.mode(GHOSTTY_MODE_MOUSE_FORMAT_SGR)?
+            || self.mode(GHOSTTY_MODE_MOUSE_FORMAT_SGR_PIXELS)?
+        {
+            MouseProtocolEncoding::Sgr
+        } else if self.mode(GHOSTTY_MODE_MOUSE_FORMAT_UTF8)? {
+            MouseProtocolEncoding::Utf8
+        } else {
+            MouseProtocolEncoding::Default
+        };
+        Ok(InputModes {
+            application_cursor: self.mode(GHOSTTY_MODE_CURSOR_KEYS)?,
+            application_keypad: self.mode(GHOSTTY_MODE_KEYPAD_KEYS)?,
+            bracketed_paste: self.mode(GHOSTTY_MODE_BRACKETED_PASTE)?,
+            mouse_mode,
+            mouse_encoding,
+        })
+    }
+
+    fn capture_rows(&mut self, size: PtySize) -> Result<ScreenCursor, VtBackendError> {
+        check(unsafe { ghostty_render_state_update(self.render_state, self.terminal) })?;
+
+        let mut cursor = GhosttyRenderStateCursor::default();
+        check(unsafe {
+            ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                (&mut cursor as *mut GhosttyRenderStateCursor).cast(),
+            )
+        })?;
+
+        if self.captured_rows.len() != usize::from(size.rows) {
+            self.captured_rows
+                .resize_with(usize::from(size.rows), CapturedRow::default);
+            self.pending_rows.resize(usize::from(size.rows), false);
+            let full = GHOSTTY_RENDER_STATE_DIRTY_FULL;
+            check(unsafe {
+                ghostty_render_state_set(
+                    self.render_state,
+                    GHOSTTY_RENDER_STATE_OPT_DIRTY,
+                    (&full as *const GhosttyRenderStateDirty).cast(),
+                )
+            })?;
+        }
+
+        let mut dirty: GhosttyRenderStateDirty = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+        check(unsafe {
+            ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_DIRTY,
+                (&mut dirty as *mut GhosttyRenderStateDirty).cast(),
+            )
+        })?;
+        let damage = match dirty {
+            GHOSTTY_RENDER_STATE_DIRTY_FALSE => VtRenderDamage::None,
+            GHOSTTY_RENDER_STATE_DIRTY_PARTIAL => VtRenderDamage::Rows,
+            _ => VtRenderDamage::Full,
+        };
+        if damage == VtRenderDamage::Full || self.pending_damage == VtRenderDamage::None {
+            self.pending_damage = damage;
+        }
+
+        check(unsafe {
+            ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                (&mut self.row_iter as *mut GhosttyRenderStateRowIterator).cast(),
+            )
+        })?;
+
+        let mut y: u16 = 0;
+        while unsafe { ghostty_render_state_row_iterator_next_dirty(self.row_iter, &mut y) } {
+            let target = self
+                .captured_rows
+                .get_mut(usize::from(y))
+                .ok_or(VtBackendError::Native(GHOSTTY_INVALID_VALUE))?;
+            let mut raw_row: GhosttyRow = 0;
+            check(unsafe {
+                ghostty_render_state_row_get(
+                    self.row_iter,
+                    GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+                    (&mut raw_row as *mut GhosttyRow).cast(),
+                )
+            })?;
+            let mut wrapped = false;
+            check(unsafe {
+                ghostty_row_get(
+                    raw_row,
+                    GHOSTTY_ROW_DATA_WRAP,
+                    (&mut wrapped as *mut bool).cast(),
+                )
+            })?;
+            target.wrapped = wrapped;
+            target.cells.clear();
+
+            check(unsafe {
+                ghostty_render_state_row_get(
+                    self.row_iter,
+                    GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                    (&mut self.row_cells as *mut GhosttyRenderStateRowCells).cast(),
+                )
+            })?;
+            while unsafe { ghostty_render_state_row_cells_next(self.row_cells) } {
+                target.cells.push(read_screen_cell(self.row_cells)?);
+            }
+            self.pending_rows[usize::from(y)] = true;
+        }
+
+        check(unsafe { ghostty_render_state_clean(self.render_state) })?;
+
+        let (row, col) = if cursor.viewport_has_value {
+            (cursor.viewport_y, cursor.viewport_x)
+        } else {
+            (0, 0)
+        };
+        Ok(ScreenCursor {
+            row,
+            col,
+            visible: cursor.visible,
+            style: map_cursor_style(cursor.visual_style, cursor.blinking),
+        })
+    }
+
+    fn snapshot(
+        &mut self,
+        size: PtySize,
+        metrics: DisplayMetrics,
+        stream_offset: u64,
+    ) -> Result<VtSnapshot, VtBackendError> {
+        let cursor = self.capture_rows(size)?;
+        let alt_screen = self.is_alternate()?;
+        let input_modes = self.input_modes()?;
+        let ansi = ansi_snapshot(self.terminal, alt_screen)?;
+        Ok(VtSnapshot {
+            size,
+            stream_offset,
+            alt_screen,
+            cells: self
+                .captured_rows
+                .iter()
+                .flat_map(|r| r.cells.iter().cloned())
+                .collect(),
+            wrapped_rows: self.captured_rows.iter().map(|r| r.wrapped).collect(),
+            cursor,
+            input_modes,
+            display_metrics: metrics,
+            ansi,
+        })
+    }
+
+    fn render_update(
+        &mut self,
+        size: PtySize,
+        metrics: DisplayMetrics,
+        stream_offset: u64,
+        alt_screen: bool,
+    ) -> Result<Option<VtRenderUpdate>, VtBackendError> {
+        let cursor = self.capture_rows(size)?;
+        let input_modes = self.input_modes()?;
+        let damage = std::mem::take(&mut self.pending_damage);
+        let key = RenderKey {
+            size,
+            alternate: alt_screen,
+            cursor,
+            input_modes,
+            metrics,
+        };
+        if damage == VtRenderDamage::None && self.last_render == Some(key) {
+            return Ok(None);
+        }
+        self.last_render = Some(key);
+        let rows = self
+            .pending_rows
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(idx, dirty)| {
+                if !std::mem::take(dirty) {
+                    return None;
+                }
+                let captured = &self.captured_rows[idx];
+                Some(VtRenderRow {
+                    row: idx as u16,
+                    wrapped: captured.wrapped,
+                    cells: captured.cells.clone(),
+                })
+            })
+            .collect();
+        Ok(Some(VtRenderUpdate {
+            size,
+            stream_offset,
+            alt_screen,
+            damage,
+            rows,
+            cursor,
+            input_modes,
+            display_metrics: metrics,
+        }))
+    }
+
+    fn visible_text(&self) -> Result<String, VtBackendError> {
+        let selection = active_selection(self.terminal)?;
+        let bytes = format_terminal(
+            self.terminal,
+            GHOSTTY_FORMATTER_FORMAT_PLAIN,
+            true,
+            true,
+            Some(&selection),
+            None,
+        )?;
+        Ok(normalize_text(&bytes))
+    }
+
+    fn encode_input(
+        &mut self,
+        events: &[VtInput],
+        size: PtySize,
+        metrics: DisplayMetrics,
+    ) -> Result<Vec<u8>, VtBackendError> {
+        let mut output = Vec::new();
+        let mut buf = [0u8; 128];
+        check(unsafe {
+            ghostty_key_encoder_set_from_terminal(self.key_encoder, self.terminal)
+        })?;
+        check(unsafe {
+            ghostty_mouse_encoder_set_from_terminal(self.mouse_encoder, self.terminal)
+        })?;
+        let cw = u32::from(metrics.cell_width_px.max(1));
+        let ch = u32::from(metrics.cell_height_px.max(1));
+        let enc_size = GhosttyMouseEncoderSize {
+            size: std::mem::size_of::<GhosttyMouseEncoderSize>(),
+            screen_width: u32::from(size.cols) * cw,
+            screen_height: u32::from(size.rows) * ch,
+            cell_width: cw,
+            cell_height: ch,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        };
+        check(unsafe {
+            ghostty_mouse_encoder_set(
+                self.mouse_encoder,
+                GHOSTTY_MOUSE_ENCODER_OPT_SIZE,
+                (&enc_size as *const GhosttyMouseEncoderSize).cast(),
+            )
+        })?;
+
+        for &ev in events {
+            match ev {
+                VtInput::Key(k) => {
+                    encode_key_event(self.key_encoder, k, &mut buf, &mut output)?;
+                }
+                VtInput::Mouse(m) => {
+                    encode_mouse_event(self.mouse_encoder, m, cw, ch, &mut buf, &mut output)?;
+                }
+            }
+        }
+        Ok(output)
+    }
+}
+
+// ============================================================================
+// Scrollback history tracker (GhosttyTrackedGridRef)
+// ============================================================================
+
+struct History {
+    start: u64,
+    count: usize,
+    tail: Option<GhosttyTrackedGridRef>,
+}
+
+impl Drop for History {
+    fn drop(&mut self) {
+        self.clear_tracked();
+    }
+}
+
+impl History {
+    fn clear_tracked(&mut self) {
+        if let Some(tracked) = self.tail.take() {
+            // SAFETY: Valid tracked grid ref owned by `self`.
+            unsafe { ghostty_tracked_grid_ref_free(tracked) };
+        }
+    }
+
+    fn invalidate(&mut self) -> Result<(), VtBackendError> {
+        self.start = self
+            .start
+            .checked_add(self.count as u64)
+            .ok_or(VtBackendError::Native(GHOSTTY_INVALID_VALUE))?;
+        self.count = 0;
+        self.clear_tracked();
+        Ok(())
+    }
+
+    fn refresh(&mut self, terminal: GhosttyTerminal) -> Result<(), VtBackendError> {
+        let mut screen: GhosttyTerminalScreen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        check(unsafe {
+            ghostty_terminal_get(
+                terminal,
+                GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+                (&mut screen as *mut GhosttyTerminalScreen).cast(),
+            )
+        })?;
+        if screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE {
+            return Ok(());
+        }
+
+        let mut count: usize = 0;
+        check(unsafe {
+            ghostty_terminal_get(
+                terminal,
+                GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS,
+                (&mut count as *mut usize).cast(),
+            )
+        })?;
+        if count == 0 {
+            return self.invalidate();
+        }
+
+        if let Some(tracked) = self.tail {
+            let previous_last = self.start + self.count as u64 - 1;
+            let mut coord = GhosttyPointCoordinate::default();
+            let res = unsafe {
+                ghostty_tracked_grid_ref_point(tracked, GHOSTTY_POINT_TAG_HISTORY, &mut coord)
+            };
+            if res == GHOSTTY_SUCCESS {
+                self.start = previous_last
+                    .checked_sub(u64::from(coord.y))
+                    .unwrap_or(previous_last + 1);
+            } else {
+                self.invalidate()?;
+            }
+        }
+        self.start
+            .checked_add(count as u64)
+            .ok_or(VtBackendError::Native(GHOSTTY_INVALID_VALUE))?;
+        self.count = count;
+        self.clear_tracked();
+
+        let mut tracked: GhosttyTrackedGridRef = ptr::null_mut();
+        check(unsafe {
+            ghostty_terminal_grid_ref_track(
+                terminal,
+                GhosttyPoint::history(0, (count - 1) as u32),
+                &mut tracked,
+            )
+        })?;
+        self.tail = Some(tracked);
+        Ok(())
+    }
+
+    fn tail(&mut self, terminal: GhosttyTerminal, limit: usize) -> Result<String, VtBackendError> {
+        self.refresh(terminal)?;
+        if self.count == 0 || limit == 0 {
+            return Ok(String::new());
+        }
+        let sel = history_selection(terminal, self.count.saturating_sub(limit), self.count - 1)?;
+        let bytes = format_terminal(
+            terminal,
+            GHOSTTY_FORMATTER_FORMAT_PLAIN,
+            false,
+            true,
+            Some(&sel),
+            None,
+        )?;
+        Ok(normalize_text(&bytes))
+    }
+
+    fn page(
+        &mut self,
+        terminal: GhosttyTerminal,
+        before_line: u64,
+        limit: usize,
+    ) -> Result<ScrollbackPage, VtBackendError> {
+        let mut screen: GhosttyTerminalScreen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        check(unsafe {
+            ghostty_terminal_get(
+                terminal,
+                GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+                (&mut screen as *mut GhosttyTerminalScreen).cast(),
+            )
+        })?;
+        if screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE {
+            return Ok(ScrollbackPage {
+                lines: Vec::new(),
+                next_before: None,
+                truncated: true,
+            });
+        }
+        self.refresh(terminal)?;
+        let end = before_line
+            .saturating_sub(self.start)
+            .min(self.count as u64) as usize;
+        let start = end.saturating_sub(limit.min(PAGE_LINES));
+        let mut lines = Vec::with_capacity(end - start);
+        for row in start..end {
+            let sel = history_selection(terminal, row, row)?;
+            let plain = format_terminal(
+                terminal,
+                GHOSTTY_FORMATTER_FORMAT_PLAIN,
+                false,
+                true,
+                Some(&sel),
+                None,
+            )?;
+            let vt_bytes = format_terminal(
+                terminal,
+                GHOSTTY_FORMATTER_FORMAT_VT,
+                false,
+                true,
+                Some(&sel),
+                None,
+            )?;
+            lines.push(ScrollbackLine {
+                line: self.start + row as u64,
+                text: normalize_text(&plain),
+                ansi: String::from_utf8_lossy(&vt_bytes).into_owned(),
+            });
+        }
+        Ok(ScrollbackPage {
+            lines,
+            next_before: (start != 0 && start < end).then_some(self.start + start as u64),
+            truncated: start == 0 && self.start != 0,
+        })
+    }
+}
+
+// ============================================================================
+// Helper conversions & formatting
+// ============================================================================
+
+fn rgb([r, g, b]: [u8; 3]) -> GhosttyColorRgb {
+    GhosttyColorRgb { r, g, b }
+}
+
+fn to_color(color: GhosttyStyleColor) -> Color {
+    match color.tag {
+        // SAFETY: Union variant matches `color.tag` per libghostty-vt C ABI.
+        GHOSTTY_STYLE_COLOR_PALETTE => Color::Idx(unsafe { color.value.palette }),
+        GHOSTTY_STYLE_COLOR_RGB => {
+            let c = unsafe { color.value.rgb };
+            Color::Rgb(c.r, c.g, c.b)
+        }
+        _ => Color::Default,
+    }
+}
+
+fn map_cursor_style(visual: GhosttyCursorStyle, blinking: bool) -> CursorStyle {
+    match (visual, blinking) {
+        (GHOSTTY_CURSOR_STYLE_BAR, true) => CursorStyle::BlinkVerticalBar,
+        (GHOSTTY_CURSOR_STYLE_BAR, false) => CursorStyle::SteadyVerticalBar,
+        (GHOSTTY_CURSOR_STYLE_UNDERLINE, true) => CursorStyle::BlinkUnderline,
+        (GHOSTTY_CURSOR_STYLE_UNDERLINE, false) => CursorStyle::SteadyUnderline,
+        (_, true) => CursorStyle::BlinkBlock,
+        (_, false) => CursorStyle::SteadyBlock,
+    }
+}
+
+fn read_screen_cell(cells: GhosttyRenderStateRowCells) -> Result<ScreenCell, VtBackendError> {
+    let mut raw: GhosttyCell = 0;
+    let mut style = GhosttyStyle::default();
+    unsafe {
+        check(ghostty_render_state_row_cells_get(
+            cells,
+            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+            (&mut raw as *mut GhosttyCell).cast(),
+        ))?;
+        check(ghostty_render_state_row_cells_get(
+            cells,
+            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+            (&mut style as *mut GhosttyStyle).cast(),
+        ))?;
+    }
+
+    let mut has_text = false;
+    check(unsafe {
+        ghostty_cell_get(
+            raw,
+            GHOSTTY_CELL_DATA_HAS_TEXT,
+            (&mut has_text as *mut bool).cast(),
+        )
+    })?;
+    let text = if has_text {
+        read_cell_graphemes_utf8(cells)?
+    } else {
+        String::new()
+    };
+
+    let mut wide: GhosttyCellWide = GHOSTTY_CELL_WIDE_NARROW;
+    let mut content_tag: GhosttyCellContentTag = 0;
+    unsafe {
+        check(ghostty_cell_get(
+            raw,
+            GHOSTTY_CELL_DATA_WIDE,
+            (&mut wide as *mut GhosttyCellWide).cast(),
+        ))?;
+        check(ghostty_cell_get(
+            raw,
+            GHOSTTY_CELL_DATA_CONTENT_TAG,
+            (&mut content_tag as *mut GhosttyCellContentTag).cast(),
+        ))?;
+    }
+
+    let background = match content_tag {
+        GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE => {
+            let mut idx: u8 = 0;
+            check(unsafe {
+                ghostty_cell_get(
+                    raw,
+                    GHOSTTY_CELL_DATA_COLOR_PALETTE,
+                    (&mut idx as *mut u8).cast(),
+                )
+            })?;
+            Color::Idx(idx)
+        }
+        GHOSTTY_CELL_CONTENT_BG_COLOR_RGB => {
+            let mut c = GhosttyColorRgb::default();
+            check(unsafe {
+                ghostty_cell_get(
+                    raw,
+                    GHOSTTY_CELL_DATA_COLOR_RGB,
+                    (&mut c as *mut GhosttyColorRgb).cast(),
+                )
+            })?;
+            Color::Rgb(c.r, c.g, c.b)
+        }
+        _ => to_color(style.bg_color),
+    };
+
+    Ok(ScreenCell {
+        text,
+        wide: wide == GHOSTTY_CELL_WIDE_WIDE,
+        wide_continuation: matches!(
+            wide,
+            GHOSTTY_CELL_WIDE_SPACER_TAIL | GHOSTTY_CELL_WIDE_SPACER_HEAD
+        ),
+        foreground: to_color(style.fg_color),
+        background,
+        bold: (style.flags & GHOSTTY_STYLE_FLAG_BOLD) != 0,
+        dim: (style.flags & GHOSTTY_STYLE_FLAG_FAINT) != 0,
+        italic: (style.flags & GHOSTTY_STYLE_FLAG_ITALIC) != 0,
+        underline: (style.flags & GHOSTTY_STYLE_UNDERLINE_MASK) != 0,
+        inverse: (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) != 0,
+    })
+}
+
+fn read_cell_graphemes_utf8(cells: GhosttyRenderStateRowCells) -> Result<String, VtBackendError> {
+    let mut stack = [0u8; 64];
+    let mut buf = GhosttyBuffer {
+        ptr: stack.as_mut_ptr(),
+        cap: stack.len(),
+        len: 0,
+    };
+    let res = unsafe {
+        ghostty_render_state_row_cells_get(
+            cells,
+            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+            (&mut buf as *mut GhosttyBuffer).cast(),
+        )
+    };
+    if res == GHOSTTY_SUCCESS {
+        return Ok(String::from_utf8_lossy(&stack[..buf.len]).into_owned());
+    }
+    if res == GHOSTTY_OUT_OF_SPACE {
+        let mut heap = vec![0u8; buf.len];
+        let mut hbuf = GhosttyBuffer {
+            ptr: heap.as_mut_ptr(),
+            cap: heap.len(),
+            len: 0,
+        };
+        check(unsafe {
+            ghostty_render_state_row_cells_get(
+                cells,
+                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                (&mut hbuf as *mut GhosttyBuffer).cast(),
+            )
+        })?;
+        heap.truncate(hbuf.len);
+        return Ok(String::from_utf8_lossy(&heap).into_owned());
+    }
+    Err(VtBackendError::Native(res))
+}
+
+fn active_selection(terminal: GhosttyTerminal) -> Result<GhosttySelection, VtBackendError> {
+    let mut cols: u16 = 0;
+    let mut rows: u16 = 0;
+    unsafe {
+        check(ghostty_terminal_get(
+            terminal,
+            GHOSTTY_TERMINAL_DATA_COLS,
+            (&mut cols as *mut u16).cast(),
+        ))?;
+        check(ghostty_terminal_get(
+            terminal,
+            GHOSTTY_TERMINAL_DATA_ROWS,
+            (&mut rows as *mut u16).cast(),
+        ))?;
+    }
+    let mut start = GhosttyGridRef::default();
+    let mut end = GhosttyGridRef::default();
+    unsafe {
+        check(ghostty_terminal_grid_ref(
+            terminal,
+            GhosttyPoint::active(0, 0),
+            &mut start,
+        ))?;
+        check(ghostty_terminal_grid_ref(
+            terminal,
+            GhosttyPoint::active(cols.saturating_sub(1), u32::from(rows.saturating_sub(1))),
+            &mut end,
+        ))?;
+    }
+    Ok(GhosttySelection {
+        start,
+        end,
+        rectangle: false,
+    })
+}
+
+fn history_selection(
+    terminal: GhosttyTerminal,
+    start_row: usize,
+    end_row: usize,
+) -> Result<GhosttySelection, VtBackendError> {
+    let mut cols: u16 = 0;
+    check(unsafe {
+        ghostty_terminal_get(
+            terminal,
+            GHOSTTY_TERMINAL_DATA_COLS,
+            (&mut cols as *mut u16).cast(),
+        )
+    })?;
+    let mut start = GhosttyGridRef::default();
+    let mut end = GhosttyGridRef::default();
+    unsafe {
+        check(ghostty_terminal_grid_ref(
+            terminal,
+            GhosttyPoint::history(0, start_row as u32),
+            &mut start,
+        ))?;
+        check(ghostty_terminal_grid_ref(
+            terminal,
+            GhosttyPoint::history(cols.saturating_sub(1), end_row as u32),
+            &mut end,
+        ))?;
+    }
+    Ok(GhosttySelection {
+        start,
+        end,
+        rectangle: false,
+    })
+}
+
+fn format_terminal(
+    terminal: GhosttyTerminal,
+    emit: GhosttyFormatterFormat,
+    unwrap: bool,
+    trim: bool,
+    selection: Option<&GhosttySelection>,
+    extras: Option<GhosttyFormatterExtras>,
+) -> Result<Vec<u8>, VtBackendError> {
+    let mut formatter: GhosttyFormatter = ptr::null_mut();
+    check(unsafe { ghostty_formatter_terminal_new(ptr::null(), &mut formatter, terminal) })?;
+
+    let result = (|| -> Result<Vec<u8>, VtBackendError> {
+        unsafe {
+            check(ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_EMIT,
+                (&emit as *const GhosttyFormatterFormat).cast(),
+            ))?;
+            check(ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_UNWRAP,
+                (&unwrap as *const bool).cast(),
+            ))?;
+            check(ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_TRIM,
+                (&trim as *const bool).cast(),
+            ))?;
+            if let Some(sel) = selection {
+                check(ghostty_formatter_set(
+                    formatter,
+                    GHOSTTY_FORMATTER_OPT_SELECTION,
+                    (sel as *const GhosttySelection).cast(),
+                ))?;
+            }
+            if let Some(ex) = extras {
+                check(ghostty_formatter_set(
+                    formatter,
+                    GHOSTTY_FORMATTER_OPT_EXTRAS,
+                    (&ex as *const GhosttyFormatterExtras).cast(),
+                ))?;
+            }
+            let mut ptr: *mut u8 = ptr::null_mut();
+            let mut len: usize = 0;
+            check(ghostty_formatter_format_alloc(
+                formatter,
+                ptr::null(),
+                &mut ptr,
+                &mut len,
+            ))?;
+            let bytes = if ptr.is_null() || len == 0 {
+                Vec::new()
+            } else {
+                let v = std::slice::from_raw_parts(ptr, len).to_vec();
+                ghostty_free(ptr::null(), ptr, len);
+                v
+            };
+            Ok(bytes)
+        }
+    })();
+
+    unsafe { ghostty_formatter_free(formatter) };
+    result
+}
+
+fn encode_terminal_snapshot(terminal: GhosttyTerminal) -> Result<Vec<u8>, VtBackendError> {
+    let mut ptr: *mut u8 = ptr::null_mut();
+    let mut len: usize = 0;
+    check(unsafe { ghostty_snapshot_encode_alloc(terminal, ptr::null(), &mut ptr, &mut len) })?;
+    if ptr.is_null() || len == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: Buffer allocated by libghostty-vt default allocator; freed immediately after copy.
+    let bytes = unsafe {
+        let v = std::slice::from_raw_parts(ptr, len).to_vec();
+        ghostty_free(ptr::null(), ptr, len);
+        v
+    };
+    Ok(bytes)
+}
+
+fn write_ansi(terminal: GhosttyTerminal, output: &mut Vec<u8>) -> Result<(), VtBackendError> {
+    let active = active_selection(terminal)?;
+    let extras = GHOSTTY_FORMATTER_EXTRA_PALETTE
+        | GHOSTTY_FORMATTER_EXTRA_MODES
+        | GHOSTTY_FORMATTER_EXTRA_SCROLLING_REGION
+        | GHOSTTY_FORMATTER_EXTRA_KEYBOARD
+        | GHOSTTY_FORMATTER_EXTRA_CURSOR
+        | GHOSTTY_FORMATTER_EXTRA_STYLE
+        | GHOSTTY_FORMATTER_EXTRA_HYPERLINK
+        | GHOSTTY_FORMATTER_EXTRA_KITTY_KEYBOARD
+        | GHOSTTY_FORMATTER_EXTRA_CHARSETS;
+    let formatted = format_terminal(
+        terminal,
+        GHOSTTY_FORMATTER_FORMAT_VT,
+        true,
+        false,
+        Some(&active),
+        Some(extras),
+    )?;
+    output.extend_from_slice(b"\x1b[H\x1b[2J");
+    for (idx, byte) in formatted.iter().copied().enumerate() {
+        if byte == b'\n' && (idx == 0 || formatted[idx - 1] != b'\r') {
+            output.push(b'\r');
+        }
+        output.push(byte);
+    }
+    Ok(())
+}
+
+fn ansi_snapshot(terminal: GhosttyTerminal, alt_screen: bool) -> Result<Vec<u8>, VtBackendError> {
+    let mut output = Vec::new();
+    if alt_screen {
+        // Clone via native snapshot to seed the hidden primary screen for viewers.
+        let state = encode_terminal_snapshot(terminal)?;
+        let mut decoder: GhosttySnapshotDecoder = ptr::null_mut();
+        check(unsafe {
+            ghostty_snapshot_decoder_new_buf(ptr::null(), &mut decoder, state.as_ptr(), state.len())
+        })?;
+        let mut primary: GhosttyTerminal = ptr::null_mut();
+        let decode_res = unsafe { ghostty_snapshot_decoder_decode(decoder, &mut primary) };
+        unsafe { ghostty_snapshot_decoder_free(decoder) };
+        check(decode_res)?;
+        let primary_res = (|| -> Result<(), VtBackendError> {
+            let leave = b"\x1b[?1049l";
+            unsafe { ghostty_terminal_vt_write(primary, leave.as_ptr(), leave.len()) };
+            write_ansi(primary, &mut output)?;
+            output.extend_from_slice(b"\x1b[?1049h");
+            Ok(())
+        })();
+        unsafe { ghostty_terminal_free(primary) };
+        primary_res?;
+    }
+    write_ansi(terminal, &mut output)?;
+    Ok(output)
+}
+
+fn normalize_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end_matches('\n')
+        .to_owned()
+}
+
+fn encode_mods(m: KeyModifiers) -> GhosttyMods {
+    let mut mods: GhosttyMods = 0;
+    if m.shift {
+        mods |= GHOSTTY_MODS_SHIFT;
+    }
+    if m.control {
+        mods |= GHOSTTY_MODS_CTRL;
+    }
+    if m.alt {
+        mods |= GHOSTTY_MODS_ALT;
+    }
+    if m.super_key {
+        mods |= GHOSTTY_MODS_SUPER;
+    }
+    mods
+}
+
+fn physical_key(ch: char) -> GhosttyKey {
+    match ch.to_ascii_lowercase() {
+        c @ 'a'..='z' => GHOSTTY_KEY_A + i32::from(c as u8 - b'a'),
+        c @ '0'..='9' => GHOSTTY_KEY_DIGIT_0 + i32::from(c as u8 - b'0'),
+        ' ' => GHOSTTY_KEY_SPACE,
+        _ => GHOSTTY_KEY_UNIDENTIFIED,
+    }
+}
+
+fn encode_key_event(
+    encoder: GhosttyKeyEncoder,
+    ev: KeyEvent,
+    buf: &mut [u8; 128],
+    output: &mut Vec<u8>,
+) -> Result<(), VtBackendError> {
+    let mut native: GhosttyKeyEvent = ptr::null_mut();
+    check(unsafe { ghostty_key_event_new(ptr::null(), &mut native) })?;
+    let mut utf8_buf = [0u8; 4];
+
+    let res = (|| -> Result<(), VtBackendError> {
+        let action = match ev.action {
+            KeyAction::Press => GHOSTTY_KEY_ACTION_PRESS,
+            KeyAction::Repeat => GHOSTTY_KEY_ACTION_REPEAT,
+            KeyAction::Release => GHOSTTY_KEY_ACTION_RELEASE,
+        };
+        let key = match ev.code {
+            KeyCode::Enter => GHOSTTY_KEY_ENTER,
+            KeyCode::Escape => GHOSTTY_KEY_ESCAPE,
+            KeyCode::Backspace => GHOSTTY_KEY_BACKSPACE,
+            KeyCode::Tab => GHOSTTY_KEY_TAB,
+            KeyCode::Up => GHOSTTY_KEY_ARROW_UP,
+            KeyCode::Down => GHOSTTY_KEY_ARROW_DOWN,
+            KeyCode::Left => GHOSTTY_KEY_ARROW_LEFT,
+            KeyCode::Right => GHOSTTY_KEY_ARROW_RIGHT,
+            KeyCode::Home => GHOSTTY_KEY_HOME,
+            KeyCode::End => GHOSTTY_KEY_END,
+            KeyCode::Insert => GHOSTTY_KEY_INSERT,
+            KeyCode::Delete => GHOSTTY_KEY_DELETE,
+            KeyCode::PageUp => GHOSTTY_KEY_PAGE_UP,
+            KeyCode::PageDown => GHOSTTY_KEY_PAGE_DOWN,
+            KeyCode::Character(ch) => {
+                let s = ch.encode_utf8(&mut utf8_buf);
+                unsafe {
+                    check(ghostty_key_event_set_utf8(
+                        native,
+                        GhosttyString {
+                            ptr: s.as_ptr(),
+                            len: s.len(),
+                        },
+                    ))?;
+                    check(ghostty_key_event_set_unshifted_codepoint(
+                        native,
+                        u32::from(ch.to_ascii_lowercase()),
+                    ))?;
+                }
+                physical_key(ch)
+            }
+        };
+        unsafe {
+            check(ghostty_key_event_set_action(native, action))?;
+            check(ghostty_key_event_set_key(native, key))?;
+            check(ghostty_key_event_set_mods(native, encode_mods(ev.modifiers)))?;
+        }
+        let mut written: usize = 0;
+        let rc = unsafe {
+            ghostty_key_encoder_encode(encoder, native, buf.as_mut_ptr(), buf.len(), &mut written)
+        };
+        if rc == GHOSTTY_SUCCESS {
+            output.extend_from_slice(&buf[..written]);
+            Ok(())
+        } else if rc == GHOSTTY_OUT_OF_SPACE {
+            let mut heap = vec![0u8; written];
+            check(unsafe {
+                ghostty_key_encoder_encode(
+                    encoder,
+                    native,
+                    heap.as_mut_ptr(),
+                    heap.len(),
+                    &mut written,
+                )
+            })?;
+            output.extend_from_slice(&heap[..written]);
+            Ok(())
+        } else {
+            Err(VtBackendError::Native(rc))
+        }
+    })();
+
+    unsafe { ghostty_key_event_free(native) };
+    res
+}
+
+fn encode_mouse_event(
+    encoder: GhosttyMouseEncoder,
+    ev: MouseEvent,
+    cw: u32,
+    ch: u32,
+    buf: &mut [u8; 128],
+    output: &mut Vec<u8>,
+) -> Result<(), VtBackendError> {
+    let any_pressed = ev.button.is_some() && ev.action != MouseAction::Release;
+    check(unsafe {
+        ghostty_mouse_encoder_set(
+            encoder,
+            GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
+            (&any_pressed as *const bool).cast(),
+        )
+    })?;
+
+    let mut native: GhosttyMouseEvent = ptr::null_mut();
+    check(unsafe { ghostty_mouse_event_new(ptr::null(), &mut native) })?;
+
+    let res = (|| -> Result<(), VtBackendError> {
+        let action = match ev.action {
+            MouseAction::Press => GHOSTTY_MOUSE_ACTION_PRESS,
+            MouseAction::Release => GHOSTTY_MOUSE_ACTION_RELEASE,
+            MouseAction::Motion => GHOSTTY_MOUSE_ACTION_MOTION,
+        };
+        unsafe {
+            check(ghostty_mouse_event_set_action(native, action))?;
+            match ev.button {
+                Some(btn) => {
+                    let b = match btn {
+                        MouseButton::Left => GHOSTTY_MOUSE_BUTTON_LEFT,
+                        MouseButton::Middle => GHOSTTY_MOUSE_BUTTON_MIDDLE,
+                        MouseButton::Right => GHOSTTY_MOUSE_BUTTON_RIGHT,
+                        MouseButton::WheelUp => GHOSTTY_MOUSE_BUTTON_FOUR,
+                        MouseButton::WheelDown => GHOSTTY_MOUSE_BUTTON_FIVE,
+                    };
+                    check(ghostty_mouse_event_set_button(native, b))?;
+                }
+                None => {
+                    check(ghostty_mouse_event_clear_button(native))?;
+                }
+            }
+            check(ghostty_mouse_event_set_mods(
+                native,
+                encode_mods(ev.modifiers),
+            ))?;
+            check(ghostty_mouse_event_set_position(
+                native,
+                GhosttyMousePosition {
+                    x: (u32::from(ev.col) * cw + cw / 2) as f32,
+                    y: (u32::from(ev.row) * ch + ch / 2) as f32,
+                },
+            ))?;
+        }
+        let mut written: usize = 0;
+        let rc = unsafe {
+            ghostty_mouse_encoder_encode(encoder, native, buf.as_mut_ptr(), buf.len(), &mut written)
+        };
+        if rc == GHOSTTY_SUCCESS {
+            output.extend_from_slice(&buf[..written]);
+            Ok(())
+        } else if rc == GHOSTTY_OUT_OF_SPACE {
+            let mut heap = vec![0u8; written];
+            check(unsafe {
+                ghostty_mouse_encoder_encode(
+                    encoder,
+                    native,
+                    heap.as_mut_ptr(),
+                    heap.len(),
+                    &mut written,
+                )
+            })?;
+            output.extend_from_slice(&heap[..written]);
+            Ok(())
+        } else {
+            Err(VtBackendError::Native(rc))
+        }
+    })();
+
+    unsafe { ghostty_mouse_event_free(native) };
+    res
 }
 
 #[cfg(test)]
@@ -611,236 +2072,93 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settled_observer_uses_each_original_osc_boundary() {
-        let mut vt = Vt::new(PtySize::default());
-        let mut captures = Vec::new();
-        let mut observe = |state, text| {
-            captures.push((state, text));
-            true
-        };
-        vt.feed_observing(b"one\x1b]7501;bloc", Some(&mut observe));
-        vt.feed_observing(
-            b"ked\x07two\x1b]7501;blocked\x07three\x1b]7501;working\x07",
-            Some(&mut observe),
+    fn links_official_libghostty_vt_1_1() {
+        assert!(
+            library_version().starts_with("1.1."),
+            "expected libghostty-vt 1.1.x, got {}",
+            library_version()
         );
-        assert_eq!(
-            captures,
-            [
-                (ProgramState::Blocked, "one".into()),
-                (ProgramState::Blocked, "onetwo".into()),
-            ],
+    }
+
+    #[test]
+    fn feeds_raw_bytes_verbatim_without_any_osc_or_sequence_restrictions() {
+        let mut vt = Vt::new(PtySize { rows: 4, cols: 40 }).unwrap();
+        // Mix OSC 52, OSC 8 hyperlink, OSC 7900, OSC 7901, oversized >16 KiB custom OSC, Kitty APC
+        let big_payload = "x".repeat(20 * 1024);
+        let raw = format!(
+            "\x1b]52;c;aGVsbG8=\x07\x1b]8;;https://example.com\x1b\\hi\x1b]8;;\x1b\\\x1b]7900;v=1;t=badge;k=git;v=main\x1b\\\x1b]7901;v=1;id=m1;mac=abc\x1b\\\x1b]9999;{big_payload}\x1b\\\x1b_Ga=q,i=1;\x1b\\"
         );
-        assert_eq!(vt.settled_text().as_deref(), Some("onetwothree"));
-        vt.feed(b"\x1b[8mconcealed\x1b[0m");
-        assert!(vt.settled_text().is_none());
+        let update = vt.feed(raw.as_bytes());
+        assert_eq!(update.bytes, raw.as_bytes());
+        assert_eq!(vt.read_screen(0).visible_text, "hi");
     }
 
     #[test]
-    fn a_waiting_viewer_can_resume_between_synchronized_frames_in_one_read() {
-        let backends = [
-            VtBackendKind::Rust,
-            #[cfg(feature = "ghostty-vt")]
-            VtBackendKind::Ghostty,
-        ];
-        for backend in backends {
-            let mut vt = Vt::with_backend(PtySize::default(), backend).unwrap();
-            let mut checkpoint = None;
-            let update = vt.feed_with_checkpoint(
-                b"\x1b[?2026hfirst\x1b[?2026l\x1b[?2026hsecond",
-                None,
-                Some(&mut checkpoint),
-            );
-            assert!(vt.try_snapshot().unwrap().is_none());
-            let checkpoint = checkpoint.unwrap();
-            let offset = usize::try_from(checkpoint.stream_offset - update.stream_offset).unwrap();
-            assert_eq!(&update.filtered[offset..], b"\x1b[?2026hsecond");
-            let mut viewer = Vt::new(checkpoint.size);
-            viewer.feed(&checkpoint.ansi);
-            assert_eq!(viewer.read_screen(0).visible_text.trim(), "first");
-        }
-    }
+    fn render_reports_dirty_rows_and_respects_mode_2026_sync_output() {
+        let size = PtySize { rows: 4, cols: 10 };
+        let mut vt = Vt::new(size).unwrap();
+        let initial = vt.render_update().unwrap().unwrap();
+        assert_eq!(initial.damage, VtRenderDamage::Full);
+        assert_eq!(initial.rows.len(), usize::from(size.rows));
 
-    #[test]
-    fn snapshot_waits_for_utf8_and_control_sequences() {
-        let mut vt = Vt::new(PtySize::default());
-        let first = vt.feed(b"x\xe7\x95");
-        assert_eq!(first.filtered, b"x");
-        assert!(vt.snapshot().is_none());
-        let second = vt.feed(b"\x8c\x1b[3");
-        assert_eq!(second.stream_offset, 1);
-        assert_eq!(second.filtered, "界".as_bytes());
-        assert!(vt.snapshot().is_none());
-        let third = vt.feed(b"1my\x1b]5");
-        assert_eq!(third.stream_offset, 4);
-        assert_eq!(third.filtered, b"\x1b[31my");
-        assert!(vt.snapshot().is_none());
-        assert!(vt.feed(b"2;c;VT-TEST\x1b").filtered.is_empty());
-        assert!(vt.snapshot().is_none());
-        assert!(vt.feed(b"\\").filtered.is_empty());
-        let snapshot = vt.snapshot().unwrap();
-        assert_eq!(snapshot.stream_offset, 10);
-        assert_eq!(snapshot.cells[1].text, "界");
-        assert!(snapshot.cells[1].wide);
-        assert!(snapshot.cells[2].wide_continuation);
-        assert_eq!(snapshot.cells[3].foreground, Color::Idx(1));
-        assert!(!snapshot.ansi.windows(6).any(|part| part == b"VT-TES"));
-    }
+        vt.feed(b"base");
+        let changed = vt.render_update().unwrap().unwrap();
+        assert_eq!(changed.damage, VtRenderDamage::Rows);
+        assert_eq!(changed.rows.len(), 1);
+        assert_eq!(changed.rows[0].cells[0].text, "b");
+        assert!(vt.render_update().unwrap().is_none());
 
-    #[test]
-    fn filters_clipboard_and_answers_each_query_once_for_every_chunk_boundary() {
-        let prefix = b"\x1b[4;8H";
-        let queries = b"\x1b[c\x1b[>0c\x1b[5n\x1b[6n\x1b[?6n\x1b]10;?;?;?\x07\x1b[16t";
-        let hidden = b"\x1b]52;c;CLIP\x07\x9d52;p;?\x9c\xc2\x9d52;;IGNORED\xc2\x9c\x1bPtmux;\x1b\x1b]52;c;NESTED\x1b\\";
-        let input = [
-            prefix,
-            queries.as_slice(),
-            hidden.as_slice(),
-            "界!".as_bytes(),
-        ]
-        .concat();
-        let expected_stream = [prefix, "界!".as_bytes()].concat();
-        let expected_responses = [
-            b"\x1b[?1;2c".as_slice(),
-            b"\x1b[>0;1;0c",
-            b"\x1b[0n",
-            b"\x1b[4;8R",
-            b"\x1b[?4;8R",
-            b"\x1b]10;rgb:e5e5/e5e5/e5e5\x1b\\",
-            b"\x1b]11;rgb:0000/0000/0000\x1b\\",
-            b"\x1b]12;rgb:e5e5/e5e5/e5e5\x1b\\",
-            b"\x1b[6;16;8t",
-        ];
-        for split in 0..=input.len() {
-            let mut vt = Vt::new(PtySize::default());
-            let first = vt.feed(&input[..split]);
-            let second = vt.feed(&input[split..]);
-            assert_eq!(first.stream_offset, 0, "at raw split {split}");
-            assert_eq!(second.stream_offset, first.filtered.len() as u64);
-            assert_eq!([first.filtered, second.filtered].concat(), expected_stream);
-            assert_eq!(
-                [first.responses, second.responses].concat(),
-                expected_responses
-            );
-            assert!(vt.at_ground());
-            assert_eq!(vt.raw_offset(), input.len() as u64);
-            assert_eq!(vt.stream_offset(), expected_stream.len() as u64);
-        }
-    }
-
-    #[test]
-    fn oversize_control_string_remains_filtered_through_its_terminator() {
-        let mut vt = Vt::new(PtySize::default());
-        assert!(vt.feed(b"\x1b]52;c;").filtered.is_empty());
-        for _ in 0..100 {
-            assert!(vt.feed(&[b'X'; 4096]).filtered.is_empty());
-        }
+        vt.feed(b"\x1b[?2026h\x1b[2;1Hpart");
+        assert!(vt.render_update().unwrap().is_none());
         assert!(vt.snapshot().is_none());
-        assert_eq!(vt.feed(b"\x07visible").filtered, b"visible");
-        assert_eq!(vt.read_screen(0).visible_text, "visible");
-    }
-
-    #[test]
-    fn checkpoint_recovers_partial_osc_and_utf8_with_explicit_gaps() {
-        let mut live = Vt::new(PtySize::default());
-        live.feed(b"\x1b[5n\x1b]7501;working;busy\x07\x1b]2;ti");
-        live.resize(PtySize { rows: 6, cols: 12 });
-        assert_eq!(live.clear_status(), Some(TermEvent::StatusChanged(None)));
-        let data = postcard::to_stdvec(&live.checkpoint().unwrap()).unwrap();
-        let mut restored = Vt::restore(postcard::from_bytes(&data).unwrap()).unwrap();
-        assert!(restored.snapshot().is_none());
-        assert_eq!(restored.raw_offset(), live.raw_offset());
-        assert_eq!(
-            restored.feed(b"tle\x07\xe7\x95").events,
-            [TermEvent::TitleChanged("title".into())]
-        );
-        live.feed(b"tle\x07\xe7\x95");
-        let mut restored = Vt::restore(restored.checkpoint().unwrap()).unwrap();
-        assert!(restored.snapshot().is_none());
-        let delta = restored.feed(b"\x8c");
-        assert_eq!(delta.filtered, live.feed(b"\x8c").filtered);
-        assert!(delta.responses.is_empty());
-        assert_eq!(restored.snapshot(), live.snapshot());
-        assert_eq!(restored.meta(), live.meta());
-
-        restored.skip_to(restored.raw_offset() + 100);
-        assert!(restored.checkpoint().is_none());
-        assert!(restored.snapshot().is_none());
-        assert!(restored.feed(b"\x1b[5n").responses.is_empty());
-        let last = restored.read_screen(10);
-        assert_eq!(last.incomplete_reason, Some(IncompleteReason::ReplayGap));
-        assert_eq!(last.visible_text, "界");
-        assert!(last.history_tail.is_none());
-    }
-
-    #[test]
-    fn checkpoints_stop_at_the_budget_without_invalidating_a_live_screen() {
-        let mut vt = Vt::new(PtySize::default());
-        // One oversized, still-open string exercises the storage limit without
-        // causing a corresponding unbounded string or Viewer stream.
-        let bytes = vec![b'0'; CHECKPOINT_BYTES];
-        vt.feed(b"\x1b]0;");
-        assert!(vt.feed(&bytes).filtered.is_empty());
-        assert!(vt.checkpoint().is_none());
-        assert!(vt.is_continuous());
-        assert!(vt.snapshot().is_none());
-        assert_eq!(vt.feed(b"\x07ok").filtered, b"ok");
+        vt.feed(b"ial\x1b[?2026l");
         assert!(vt.snapshot().is_some());
+        let changed = vt.render_update().unwrap().unwrap();
+        assert!(changed.rows.iter().any(|r| r.row == 1));
+        assert_eq!(vt.read_screen(0).visible_text, "base\npartial");
     }
 
     #[test]
-    fn status_and_hints_do_not_enable_input_or_history_capture() {
-        let mut vt = Vt::new(PtySize { rows: 2, cols: 20 });
-        vt.feed(b"first\r\nsecond\r\nvisible");
-        assert_eq!(vt.read_screen(10).history_tail.as_deref(), Some("first"));
-        let update = vt.feed(b"\x1b]7501;blocked;Needs approval\x07\x1b]7577;echo unsafe;file:///tmp\x1b\\\x1b]7;file:///tmp\x07");
-        assert!(update.filtered.is_empty());
-        assert!(update.responses.is_empty());
-        assert_eq!(
-            vt.meta().status.as_ref().unwrap().state,
-            ProgramState::Blocked
-        );
-        assert_eq!(
-            vt.meta().resume_hint.as_ref().unwrap().command_line,
-            "echo unsafe"
-        );
-        assert_eq!(vt.meta().cwd_hint.as_deref(), Some("file:///tmp"));
-        assert_eq!(
-            vt.read_screen(10).incomplete_reason,
-            Some(IncompleteReason::Busy)
-        );
-        assert!(vt.read_screen(10).history_tail.is_none());
-        assert_eq!(vt.clear_status(), Some(TermEvent::StatusChanged(None)));
-        vt.feed(b"\x1b[?1049hhidden");
-        assert_eq!(
-            vt.read_screen(10).incomplete_reason,
-            Some(IncompleteReason::AltScreen)
-        );
-        assert!(vt.read_screen(10).history_tail.is_none());
-        vt.feed(b"\x1b[?1049l");
-        assert_eq!(vt.read_screen(10).history_tail.as_deref(), Some("first"));
+    fn native_encoders_and_queries_work_directly_via_libghostty_1_1() {
+        let mut vt = Vt::new(PtySize::default()).unwrap();
+        let enter = VtInput::Key(KeyEvent::press(KeyCode::Enter));
+        assert_eq!(vt.encode_input(&[enter]).unwrap(), b"\r");
+
+        vt.feed(b"\x1b[>11u");
+        assert_eq!(vt.encode_input(&[enter]).unwrap(), b"\x1b[13u");
+        let query = vt.feed(b"\x1b[?u");
+        assert_eq!(query.bytes, b"\x1b[?u");
+        assert_eq!(query.responses, vec![b"\x1b[?11u".to_vec()]);
+
+        let mouse = VtInput::Mouse(MouseEvent {
+            row: 2,
+            col: 3,
+            button: Some(MouseButton::Left),
+            action: MouseAction::Press,
+            modifiers: KeyModifiers::default(),
+        });
+        assert!(vt.encode_input(&[mouse]).unwrap().is_empty());
+        vt.feed(b"\x1b[?1000;1006h");
+        assert_eq!(vt.encode_input(&[mouse]).unwrap(), b"\x1b[<0;4;3M");
     }
 
     #[test]
-    fn history_pages_use_exclusive_line_ids_and_respect_erase() {
-        let mut vt = Vt::new(PtySize { rows: 2, cols: 10 });
+    fn native_checkpoint_restores_screens_graphemes_and_scrollback() {
+        let mut vt = Vt::new(PtySize { rows: 2, cols: 10 }).unwrap();
         vt.feed(b"zero\r\none\r\ntwo\r\nthree\r\nfour");
-        let newest = vt.fetch_scrollback(u64::MAX, 2);
+        assert_eq!(vt.fetch_scrollback(u64::MAX, 1).lines[0].line, 2);
+
+        let encoded = postcard::to_stdvec(&vt.checkpoint().unwrap()).unwrap();
+        let mut restored = Vt::restore(postcard::from_bytes(&encoded).unwrap()).unwrap();
         assert_eq!(
-            newest
-                .lines
-                .iter()
-                .map(|line| line.line)
-                .collect::<Vec<_>>(),
-            [1, 2]
+            restored.fetch_scrollback(u64::MAX, 4),
+            vt.fetch_scrollback(u64::MAX, 4)
         );
-        assert_eq!(newest.next_before, Some(1));
-        let older = vt.fetch_scrollback(newest.next_before.unwrap(), 2);
-        assert_eq!(older.lines[0].text, "zero");
-        assert!(older.next_before.is_none());
-        assert!(vt.fetch_scrollback(u64::MAX, 0).lines.is_empty());
-        vt.feed(b"\x1b[3Jfive\r\nsix");
-        let newest = vt.fetch_scrollback(u64::MAX, 2);
-        assert_eq!(newest.lines[0].line, 3);
-        assert!(newest.truncated);
+        restored.feed(b"\r\nfive");
+        vt.feed(b"\r\nfive");
+        assert_eq!(
+            restored.read_screen(4).visible_text,
+            vt.read_screen(4).visible_text
+        );
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -15,8 +15,8 @@ use crate::protocol::{
     TerminationReceipt, WriteKind, WriteSegment,
 };
 use crate::vt::{
-    IncompleteReason, KeyAction, KeyCode, KeyEvent, ProgramState, ScreenSnapshot, ScrollbackPage,
-    TermEvent, TermMeta, Vt, VtBackendError, VtBackendKind, VtCheckpoint, VtInput, VtSnapshot,
+    IncompleteReason, KeyAction, KeyCode, KeyEvent, ScreenSnapshot, ScrollbackPage, Vt,
+    VtBackendError, VtCheckpoint, VtInput, VtSnapshot,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -107,12 +107,15 @@ pub enum DeliveryMode {
 pub struct TermOptions {
     pub draft_wait_timeout: Duration,
     pub draft_idle_window: Duration,
-    pub vt_backend: VtBackendKind,
+    /// When `true` (default), terminal query responses produced by `libghostty-vt`
+    /// (`WRITE_PTY` callback) are written back to the PTY automatically.
+    /// Set `false` if the embedding host answers terminal queries itself.
+    pub auto_respond_queries: bool,
 }
 
 impl TermOptions {
-    pub fn with_vt_backend(mut self, backend: VtBackendKind) -> Self {
-        self.vt_backend = backend;
+    pub fn with_auto_respond_queries(mut self, enabled: bool) -> Self {
+        self.auto_respond_queries = enabled;
         self
     }
 }
@@ -122,7 +125,7 @@ impl Default for TermOptions {
         Self {
             draft_wait_timeout: Duration::from_secs(60),
             draft_idle_window: Duration::from_secs(2),
-            vt_backend: VtBackendKind::default(),
+            auto_respond_queries: true,
         }
     }
 }
@@ -137,49 +140,10 @@ pub struct TermCheckpoint {
 
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
-    Terminal(TermEvent),
     Lifecycle(TermState),
     ReplayGap(ReplayGap),
     ScreenGap,
     QueryResponseFailed,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ScreenBoundary {
-    Status(ProgramState),
-    Exit,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct ScreenObservation {
-    pub boundary: ScreenBoundary,
-    pub text: String,
-}
-
-type ScreenFilter = Arc<dyn Fn(String) -> Option<String> + Send + Sync>;
-const MAX_PENDING_SCREENS: usize = 16;
-const MAX_OBSERVED_SCREEN_BYTES: usize = 16 * 1024;
-
-struct ScreenObservations {
-    filter: ScreenFilter,
-    pending: VecDeque<ScreenObservation>,
-}
-
-impl ScreenObservations {
-    fn has_room(&self) -> bool {
-        self.pending.len() < MAX_PENDING_SCREENS
-    }
-
-    fn record(&mut self, boundary: ScreenBoundary, text: String) -> bool {
-        if self.has_room()
-            && let Some(text) = (self.filter)(text)
-            && text.len() <= MAX_OBSERVED_SCREEN_BYTES
-            && self.pending.back().is_none_or(|last| last.text != text)
-        {
-            self.pending.push_back(ScreenObservation { boundary, text });
-        }
-        self.has_room()
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -290,52 +254,12 @@ impl TermManager {
     }
 
     pub async fn spawn(&self, spec: TermSpawnSpec) -> Result<TermId, TermError> {
-        self.spawn_inner(spec, None).await
-    }
-
-    /// Observes complete visible text at OSC boundaries and exit for a fresh PTY.
-    /// Host policy filters text before it can enter the bounded observation queue.
-    /// The guard expires on input, loss of continuity, or loss of this connection.
-    pub async fn spawn_with_screen_observations(
-        &self,
-        spec: TermSpawnSpec,
-        filter: impl Fn(String) -> Option<String> + Send + Sync + 'static,
-    ) -> Result<TermId, TermError> {
-        self.spawn_inner(spec, Some(Arc::new(filter))).await
-    }
-
-    async fn spawn_inner(
-        &self,
-        spec: TermSpawnSpec,
-        filter: Option<ScreenFilter>,
-    ) -> Result<TermId, TermError> {
         if !spec.size.is_valid() {
             return Err(TermError::InvalidSize);
         }
-        let command = if filter.is_some() {
-            Command::SpawnObserved(spec)
-        } else {
-            Command::Spawn(spec)
-        };
-        let Reply::Spawned(info) = self.engine.rpc().request(command).await? else {
+        let Reply::Spawned(info) = self.engine.rpc().request(Command::Spawn(spec)).await? else {
             return Err(TermError::Protocol("expected spawn receipt"));
         };
-        if let Some(filter) = filter {
-            let term = self
-                .engine
-                .get(info.id)
-                .ok_or(TermError::Protocol("missing spawned terminal"))?;
-            let mut live = term.live.lock().expect("terminal state");
-            if live.info.echo_enabled
-                && live.secret_epoch == 0
-                && live.info.state == TermState::Running
-            {
-                live.screens = Some(ScreenObservations {
-                    filter,
-                    pending: VecDeque::new(),
-                });
-            }
-        }
         self.engine
             .rpc()
             .request(Command::ReplayFrom {
@@ -407,12 +331,8 @@ impl Engine {
         let (query_tx, query_rx) = mpsc::channel(128);
         let term = Arc::new(Terminal {
             id: info.id,
-            live: Mutex::new(Live::restore(
-                self.generation,
-                self.options.vt_backend,
-                info,
-                checkpoint,
-            )?),
+            auto_respond_queries: self.options.auto_respond_queries,
+            live: Mutex::new(Live::restore(self.generation, info, checkpoint)?),
             action: AsyncMutex::new(()),
             updates: watch::channel(()).0,
             frames: broadcast::channel(128).0,
@@ -492,7 +412,6 @@ impl Engine {
         for term in self.terms.lock().expect("terminal table").values() {
             let mut live = term.live.lock().expect("terminal state");
             live.ground = None;
-            live.screens = None;
             if matches!(live.info.state, TermState::Running) {
                 live.info.state = state;
                 let _ = term.events.send(EngineEvent::Lifecycle(state));
@@ -540,7 +459,7 @@ impl GroundResume {
         else {
             return false;
         };
-        let Some(bytes) = update.filtered.get(offset..) else {
+        let Some(bytes) = update.bytes.get(offset..) else {
             return false;
         };
         if bytes.len() > MAX_ATTACH_TAIL.saturating_sub(self.tail.len()) {
@@ -570,22 +489,16 @@ struct Live {
     replay_gap: Option<ReplayGap>,
     waiting_ground: usize,
     ground: Option<GroundResume>,
-    screens: Option<ScreenObservations>,
 }
 
 impl Live {
     fn restore(
         generation: u64,
-        backend: VtBackendKind,
         mut info: TermInfo,
         checkpoint: Option<TermCheckpoint>,
     ) -> Result<Self, TermError> {
-        let backend_changed = checkpoint
-            .as_ref()
-            .is_some_and(|cp| cp.parser.backend() != backend);
         let restored = checkpoint.and_then(|cp| {
             if cp.generation != generation
-                || cp.parser.backend() != backend
                 || cp.info.identity != info.identity
                 || cp.info.layout_epoch != info.layout_epoch
                 || cp.info.raw_offset > info.raw_offset
@@ -602,8 +515,8 @@ impl Live {
         let vt = if let Some(restored) = restored {
             restored
         } else {
-            let mut vt = Vt::with_backend(info.size, backend)?;
-            if backend_changed || info.raw_offset != 0 || info.layout_epoch != 0 {
+            let mut vt = Vt::new(info.size)?;
+            if info.raw_offset != 0 || info.layout_epoch != 0 {
                 vt.mark_gap(IncompleteReason::ScreenGap);
             }
             vt
@@ -620,7 +533,6 @@ impl Live {
             replay_gap: None,
             waiting_ground: 0,
             ground: None,
-            screens: None,
         })
     }
 
@@ -653,10 +565,6 @@ impl Live {
         kind: WriteKind,
         segments: Vec<WriteSegment>,
     ) -> Result<(u64, Command), TermError> {
-        if !matches!(kind, WriteKind::Query) {
-            // No classification survives a PTY application echoing or transforming input.
-            self.screens = None;
-        }
         self.write_id = next(self.write_id)?;
         Ok((
             self.write_id,
@@ -673,6 +581,7 @@ impl Live {
 
 struct Terminal {
     id: TermId,
+    auto_respond_queries: bool,
     live: Mutex<Live>,
     // Serializes authorization with submission. A pending PTY write never holds this lock.
     action: AsyncMutex<()>,
@@ -694,7 +603,6 @@ impl Terminal {
 
     fn apply_gap(&self, live: &mut Live, resumed_at: u64, replay_gap: Option<ReplayGap>) {
         live.ground = None;
-        live.screens = None;
         live.vt.skip_to(resumed_at);
         if let Some(gap) = replay_gap {
             live.replay_gap = Some(gap);
@@ -706,11 +614,8 @@ impl Terminal {
         let _ = self.frames.send(AttachFrame::ResyncRequired);
     }
 
-    fn output(&self, offset: u64, bytes: &[u8], screen_eligible: bool) {
+    fn output(&self, offset: u64, bytes: &[u8], _screen_eligible: bool) {
         let mut live = self.live.lock().expect("terminal state");
-        if !screen_eligible {
-            live.screens = None;
-        }
         if live.vt.raw_offset() != offset {
             self.apply_gap(&mut live, offset, None);
         }
@@ -718,24 +623,8 @@ impl Terminal {
         let request_checkpoint = live.waiting_ground != 0 && live.ground.is_none();
         let mut checkpoint = None;
         let capture = request_checkpoint.then_some(&mut checkpoint);
-        let Live { vt, screens, .. } = &mut *live;
-        let update = if let Some(screens) = screens
-            && screens.has_room()
-        {
-            let mut remaining = MAX_PENDING_SCREENS;
-            vt.feed_with_checkpoint(
-                bytes,
-                Some(&mut |state, text| {
-                    remaining -= 1;
-                    screens.record(ScreenBoundary::Status(state), text) && remaining != 0
-                }),
-                capture,
-            )
-        } else {
-            vt.feed_with_checkpoint(bytes, None, capture)
-        };
+        let update = live.vt.feed_with_checkpoint(bytes, capture);
         if !live.vt.is_continuous() {
-            live.screens = None;
             live.ground = None;
         } else {
             if let Some(snapshot) = checkpoint {
@@ -757,24 +646,23 @@ impl Terminal {
             let _ = self.events.send(EngineEvent::ScreenGap);
             let _ = self.frames.send(AttachFrame::ResyncRequired);
         }
-        if !update.filtered.is_empty() {
+        if !update.bytes.is_empty() {
             let _ = self.frames.send(AttachFrame::Data {
                 stream_offset: update.stream_offset,
-                bytes: update.filtered,
+                bytes: update.bytes,
             });
         }
-        for event in update.events {
-            let _ = self.events.send(EngineEvent::Terminal(event));
-        }
-        for response in update.responses {
-            if self.query_tx.try_send(response).is_err() {
-                let _ = self.events.send(EngineEvent::QueryResponseFailed);
+        if self.auto_respond_queries {
+            for response in update.responses {
+                if self.query_tx.try_send(response).is_err() {
+                    let _ = self.events.send(EngineEvent::QueryResponseFailed);
+                }
             }
         }
         self.updates.send_replace(());
     }
 
-    fn update_info(&self, mut info: TermInfo, screen_eligible: bool) {
+    fn update_info(&self, mut info: TermInfo, _screen_eligible: bool) {
         let mut live = self.live.lock().expect("terminal state");
         if info.layout_epoch > live.info.layout_epoch && info.size.is_valid() {
             let continuous = live.vt.is_continuous();
@@ -791,35 +679,7 @@ impl Terminal {
         if live.info.echo_enabled && !info.echo_enabled {
             live.secret_epoch = live.secret_epoch.saturating_add(1);
         }
-        if !screen_eligible
-            || !info.echo_enabled
-            || !live.vt.is_continuous()
-            || matches!(info.state, TermState::Unknown | TermState::Lost)
-            || matches!(info.state, TermState::Exited(exit) if exit.output_discarded)
-        {
-            live.screens = None;
-        }
-        let pgid = info.identity.pgid;
-        if info.interactive_shell
-            && info.foreground_pgid == Some(pgid)
-            && live
-                .info
-                .foreground_pgid
-                .is_some_and(|previous| previous != pgid)
-            && let Some(event) = live.vt.clear_status()
-        {
-            let _ = self.events.send(EngineEvent::Terminal(event));
-        }
         if info.state != live.info.state {
-            let Live { vt, screens, .. } = &mut *live;
-            if matches!(info.state, TermState::Exited(_))
-                && info.raw_offset == vt.raw_offset()
-                && let Some(observer) = screens
-                && observer.has_room()
-                && let Some(text) = vt.settled_text()
-            {
-                observer.record(ScreenBoundary::Exit, text);
-            }
             let _ = self.events.send(EngineEvent::Lifecycle(info.state));
         }
         if matches!(info.state, TermState::Exited(exit) if exit.output_discarded) {
@@ -882,16 +742,6 @@ pub struct TermHandle {
 impl TermHandle {
     pub fn info(&self) -> TermInfo {
         self.term.live.lock().expect("terminal state").info.clone()
-    }
-
-    pub fn meta(&self) -> TermMeta {
-        self.term
-            .live
-            .lock()
-            .expect("terminal state")
-            .vt
-            .meta()
-            .clone()
     }
 
     pub fn replay_gap(&self) -> Option<ReplayGap> {
@@ -1205,58 +1055,18 @@ impl TermHandle {
             .read_screen(history_lines)
     }
 
-    /// Returns the next host-filtered candidate without releasing it.
-    pub fn screen_observation(&self) -> Option<ScreenObservation> {
-        self.term
-            .live
-            .lock()
-            .expect("terminal state")
-            .screens
-            .as_ref()?
-            .pending
-            .front()
-            .cloned()
-    }
-
-    /// Release a candidate after the host has handled it.
-    pub fn acknowledge_screen_observation(&self, observation: &ScreenObservation) {
-        let mut live = self.term.live.lock().expect("terminal state");
-        if let Some(screens) = &mut live.screens
-            && screens.pending.front() == Some(observation)
-        {
-            screens.pending.pop_front();
-        }
-    }
-
-    /// Returns the current host-filtered screen if this fresh observation is still eligible.
-    pub async fn observe_screen_now(&self) -> Result<Option<String>, TermError> {
-        if self
-            .term
-            .live
-            .lock()
-            .expect("terminal state")
-            .screens
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let Reply::ScreenPosition(position) = self
-            .engine
-            .rpc()
-            .request(Command::CheckScreen { term: self.term.id })
-            .await?
-        else {
-            return Err(TermError::Protocol("expected holder screen position"));
+    /// Writes a host-generated terminal query response directly to the PTY.
+    pub async fn write_query_response(&self, bytes: Vec<u8>) -> Result<SendOutcome, TermError> {
+        let (id, response) = {
+            let _action = self.term.action.lock().await;
+            let mut live = self.term.live.lock().expect("terminal state");
+            let (id, request) = live.write(
+                WriteKind::Query,
+                vec![WriteSegment { delay_ms: 0, bytes }],
+            )?;
+            (id, self.engine.rpc().submit(request)?)
         };
-        let live = self.term.live.lock().expect("terminal state");
-        if position != Some((live.vt.raw_offset(), live.info.layout_epoch)) {
-            return Ok(None);
-        }
-        let text = live
-            .screens
-            .as_ref()
-            .and_then(|screens| (screens.filter)(live.vt.settled_text()?));
-        Ok(text.filter(|text| text.len() <= MAX_OBSERVED_SCREEN_BYTES))
+        finish_write(id, response).await
     }
 
     pub fn fetch_scrollback(&self, before_line: u64, limit: usize) -> ScrollbackPage {

@@ -770,52 +770,6 @@ async fn screen_eligibility_stays_closed_through_echo_restore_replay_and_exit() 
 }
 
 #[tokio::test]
-async fn overflowing_the_observation_queue_preserves_the_first_sixteen() {
-    let holder = Holder::launch().await;
-    let manager = TermManager::connect(&holder.socket, holder.token.clone())
-        .await
-        .unwrap();
-    let term = manager
-        .spawn_with_screen_observations(
-            shell(
-                r#"
-            i=0
-            while [ "$i" -lt 17 ]; do
-                printf '\033[2J\033[Hscreen-%s\033]7501;done\007' "$i"
-                i=$((i+1))
-            done
-        "#,
-                &[],
-            ),
-            Some,
-        )
-        .await
-        .unwrap();
-    let handle = manager.get(term).unwrap();
-    timeout(WAIT, async {
-        while !matches!(handle.info().state, TermState::Exited(_)) {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    for i in 0..16 {
-        let observation = handle.screen_observation().expect("queued candidate");
-        assert_eq!(observation.text, format!("screen-{i}"));
-        handle.acknowledge_screen_observation(&observation);
-    }
-    assert!(handle.screen_observation().is_none());
-    assert_eq!(
-        handle.observe_screen_now().await.unwrap().as_deref(),
-        Some("screen-16")
-    );
-    drop(handle);
-    drop(manager);
-    let peer = holder.attach().await;
-    holder.drain(peer).await;
-}
-
-#[tokio::test]
 async fn viewer_rejoins_at_the_ground_between_synchronized_pty_frames() {
     let holder = Holder::launch().await;
     let marker = holder.dir.path().join("continue");
@@ -850,7 +804,7 @@ async fn viewer_rejoins_at_the_ground_between_synchronized_pty_frames() {
 
     std::fs::write(&marker, []).unwrap();
     let mut viewer = timeout(WAIT, attach).await.unwrap().unwrap();
-    let mut screen = octoii_term::vt::Vt::new(viewer.snapshot.size);
+    let mut screen = octoii_term::vt::Vt::new(viewer.snapshot.size).unwrap();
     screen.feed(&viewer.snapshot.ansi);
     assert_eq!(screen.read_screen(0).visible_text.trim(), "first");
     let frame = timeout(WAIT, viewer.next_frame()).await.unwrap().unwrap();
