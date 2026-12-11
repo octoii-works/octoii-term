@@ -21,7 +21,7 @@ Hosts receive structured signals from `TermHandle::subscribe_events()` as `Engin
 | `777;notify;<title>;<body>` | `TermEvent::Notification` with a title and body |
 | `133;A`, `133;B`, `133;C`, `133;D[;<exit_code>]` | `TermEvent::ShellBoundary` for prompt start, command start, execution, and finish |
 
-Frames accept BEL or ST (ESC followed by a backslash). The `9;4` prefix is reserved for progress. The parser discards OSC payloads over 4096 bytes. Notification text strips controls and directional formatting characters, then limits titles to 256 Unicode scalars and bodies to 1024. These sequences are display hints from the PTY and stay out of the Viewer stream.
+Frames accept BEL or ST (ESC followed by a backslash). The `9;4` prefix is reserved for progress. The parser discards OSC payloads over 16384 bytes (16 KiB). Safe visual OSCs (`8`, `22`, `66`) pass through to the Viewer stream with canonical ST framing, while extension/authenticated OSCs (`99`, `633`, `3008`, KV `7501`, signed `7577`, `7900`, `7901`) surface only as `TermEvent::Osc` on the host event channel and stay out of the Viewer stream. Notification text strips controls and directional formatting characters, then limits titles to 256 Unicode scalars and bodies to 1024.
 
 The latest progress is available in `TermMeta.progress`. A clear frame removes it. Checkpoint replay restores the progress and any pending frame without delivering historical notifications or command boundaries again.
 

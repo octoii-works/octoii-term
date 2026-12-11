@@ -169,6 +169,9 @@ pub enum TermEvent {
     Notification(TermNotification),
     Progress(ProgressUpdate),
     ShellBoundary(ShellBoundary),
+    /// Structured extension OSC frame (e.g. OSC 99, 633, 3008, 7501 KV, 7577 signed, 7900, 7901).
+    /// Stripped from the Viewer byte stream and surfaced only on the host event channel.
+    Osc { code: u16, payload: Vec<u8> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

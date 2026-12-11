@@ -562,6 +562,16 @@ impl<B: VtBackend> Interpreter<B> {
                 self.meta.cwd_hint = Some(cwd.clone());
                 TermEvent::CwdChanged(cwd)
             }
+            Some(8 | 22 | 66) => {
+                if body.iter().all(|&b| b >= 0x20 && b != 0x7f) {
+                    let mut frame = Vec::with_capacity(body.len() + 4);
+                    frame.extend_from_slice(b"\x1b]");
+                    frame.extend_from_slice(body);
+                    frame.extend_from_slice(b"\x1b\\");
+                    self.display(&frame, output);
+                }
+                return;
+            }
             Some(9) if value == b"4" || value.starts_with(b"4;") => {
                 let Some(progress) = value.strip_prefix(b"4;").and_then(progress_update) else {
                     return;
@@ -569,7 +579,7 @@ impl<B: VtBackend> Interpreter<B> {
                 self.meta.progress = (progress.state != ProgressState::Clear).then_some(progress);
                 TermEvent::Progress(progress)
             }
-            Some(9 | 777 | 133) if output.is_none() => return,
+            Some(9 | 99 | 133 | 633 | 777 | 3008 | 7900 | 7901) if output.is_none() => return,
             Some(9) => {
                 let Some(event) = notification(None, value) else {
                     return;
@@ -586,6 +596,10 @@ impl<B: VtBackend> Interpreter<B> {
                 };
                 TermEvent::ShellBoundary(boundary)
             }
+            Some(code @ (99 | 633 | 3008 | 7900 | 7901)) => TermEvent::Osc {
+                code,
+                payload: value.to_vec(),
+            },
             Some(777) => {
                 let Some((title, body)) = value.strip_prefix(b"notify;").and_then(split_parameter)
                 else {
@@ -597,27 +611,43 @@ impl<B: VtBackend> Interpreter<B> {
                 event
             }
             Some(7501) => {
-                let Some(event) = self.program_status(value) else {
-                    return;
-                };
-                event
-            }
-            Some(7577) => {
-                let hint = plain_text(value, 4096);
-                let (command, cwd) = hint
-                    .rsplit_once(';')
-                    .map_or((hint.as_str(), None), |(command, cwd)| {
-                        (command, (!cwd.is_empty()).then(|| cwd.to_owned()))
-                    });
-                if command.is_empty() {
+                if let Some(event) = self.program_status(value) {
+                    event
+                } else if output.is_some() && value.contains(&b'=') {
+                    TermEvent::Osc {
+                        code: 7501,
+                        payload: value.to_vec(),
+                    }
+                } else {
                     return;
                 }
-                let hint = UntrustedResumeHint {
-                    command_line: command.to_owned(),
-                    cwd,
-                };
-                self.meta.resume_hint = Some(hint.clone());
-                TermEvent::ResumeHintChanged(hint)
+            }
+            Some(7577) => {
+                if value.windows(4).any(|w| w == b"mac=") || value.starts_with(b"v=") {
+                    if output.is_none() {
+                        return;
+                    }
+                    TermEvent::Osc {
+                        code: 7577,
+                        payload: value.to_vec(),
+                    }
+                } else {
+                    let hint = plain_text(value, 4096);
+                    let (command, cwd) = hint
+                        .rsplit_once(';')
+                        .map_or((hint.as_str(), None), |(command, cwd)| {
+                            (command, (!cwd.is_empty()).then(|| cwd.to_owned()))
+                        });
+                    if command.is_empty() {
+                        return;
+                    }
+                    let hint = UntrustedResumeHint {
+                        command_line: command.to_owned(),
+                        cwd,
+                    };
+                    self.meta.resume_hint = Some(hint.clone());
+                    TermEvent::ResumeHintChanged(hint)
+                }
             }
             // OSC is handled inside the authority. In particular no clipboard
             // sequence, passthrough payload, or query is sent to a Viewer.

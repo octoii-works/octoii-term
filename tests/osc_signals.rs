@@ -187,7 +187,7 @@ fn notification_text_is_cleaned_and_truncated_on_scalar_boundaries() {
 fn frame_budget_counts_controls_and_discards_overflow_until_the_terminator() {
     let mut vt = Vt::new(PtySize::default());
     let mut at_limit = b"9;".to_vec();
-    at_limit.resize(4096, b'x');
+    at_limit.resize(16 * 1024, b'x');
     assert_eq!(
         vt.feed(&osc(&at_limit, b"\x1b\\")).events,
         [notification(None, &"x".repeat(1024)),]
@@ -195,7 +195,7 @@ fn frame_budget_counts_controls_and_discards_overflow_until_the_terminator() {
     for byte in [b'x', b'\r', 0x7f, 0x81] {
         let prefix = vt.feed(b"\x1b]9;discard");
         assert!(prefix.events.is_empty() && prefix.filtered.is_empty());
-        for _ in 0..10 {
+        for _ in 0..34 {
             let part = vt.feed(&[byte; 509]);
             assert!(part.events.is_empty() && part.filtered.is_empty());
             assert!(!vt.at_ground());
@@ -210,6 +210,61 @@ fn frame_budget_counts_controls_and_discards_overflow_until_the_terminator() {
         );
         assert!(vt.at_ground());
     }
+}
+
+#[test]
+fn visual_oscs_pass_through_and_extension_oscs_surface_as_events_only() {
+    let mut vt = Vt::new(PtySize::default());
+    let hyperlink = b"\x1b]8;;https://example.com\x07click\x1b]8;;\x07";
+    let pointer = b"\x1b]22;pointer\x1b\\";
+    let sizing = b"\x1b]66;s=2;Big\x1b\\";
+    let out = vt.feed(&[hyperlink.as_slice(), pointer, sizing].concat());
+    assert!(out.events.is_empty());
+    assert_eq!(
+        out.filtered,
+        b"\x1b]8;;https://example.com\x1b\\click\x1b]8;;\x1b\\\x1b]22;pointer\x1b\\\x1b]66;s=2;Big\x1b\\"
+    );
+
+    // Control characters inside visual OSCs are rejected.
+    let smuggled = vt.feed(b"\x1b]8;;https://bad\x01host\x07");
+    assert!(smuggled.filtered.is_empty());
+
+    // Extension & authenticated OSCs emit TermEvent::Osc and never leak into filtered Viewer bytes.
+    let ext = vt.feed(concat!(
+        "\x1b]7900;v=1;t=badge;k=git;v=main\x1b\\",
+        "\x1b]7901;v=1;id=m1;op=upsert;mac=deadbeef\x1b\\",
+        "\x1b]7577;v=1;cmd=claude;mac=cafebabe\x1b\\",
+        "\x1b]7501;id=sub;state=working\x1b\\",
+        "\x1b]3008;start=abc;user=dev\x1b\\",
+        "visible",
+    ).as_bytes());
+    assert_eq!(ext.filtered, b"visible");
+    assert_eq!(
+        ext.events,
+        vec![
+            TermEvent::Osc {
+                code: 7900,
+                payload: b"v=1;t=badge;k=git;v=main".to_vec(),
+            },
+            TermEvent::Osc {
+                code: 7901,
+                payload: b"v=1;id=m1;op=upsert;mac=deadbeef".to_vec(),
+            },
+            TermEvent::Osc {
+                code: 7577,
+                payload: b"v=1;cmd=claude;mac=cafebabe".to_vec(),
+            },
+            TermEvent::Osc {
+                code: 7501,
+                payload: b"id=sub;state=working".to_vec(),
+            },
+            TermEvent::Osc {
+                code: 3008,
+                payload: b"start=abc;user=dev".to_vec(),
+            },
+        ]
+    );
+    assert_eq!(vt.meta().resume_hint, None);
 }
 
 #[test]

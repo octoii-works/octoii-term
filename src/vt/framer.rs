@@ -2,7 +2,7 @@
 
 use memchr::memchr3;
 
-const MAX_SEQUENCE: usize = 4096;
+const MAX_SEQUENCE: usize = 16 * 1024;
 
 pub(super) enum Token<'a> {
     Text(&'a [u8]),
